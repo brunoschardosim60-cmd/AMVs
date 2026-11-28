@@ -5,7 +5,7 @@
  */
 import { mean, movingAverage, normalize, percentile, rmsFrames, stft, toDb } from './dsp.js';
 
-export const MUSIC_ANALYSIS_VERSION = 'm6';
+export const MUSIC_ANALYSIS_VERSION = 'm7';
 
 export type SectionLabel = 'intro' | 'verso' | 'pré-refrão' | 'refrão' | 'drop' | 'ponte' | 'final';
 export type MusicEventType = 'onset' | 'impact' | 'growth' | 'pause' | 'drop' | 'section-change' | 'rhythm-change';
@@ -102,6 +102,8 @@ export interface OnsetEnvelope {
    * com só meia janela, toda batida saía ~24 ms adiantada.
    */
   offsetS: number;
+  /** Nível (amplitude, 0..1) do subgrave 30–120 Hz por quadro: bumbo + baixo sustentado. */
+  bassLevel?: Float32Array;
 }
 
 /** Envelope de ataques: fluxo espectral positivo em log, suavizado. */
@@ -147,6 +149,16 @@ export function onsetEnvelope(samples: Float32Array, sampleRate: number): OnsetE
     const w = bandWeights[bIdx] ?? 1;
     for (let f = 0; f < n; f++) env[f] = env[f]! + nb[f]! * w;
   }
+  // nível do subgrave (não é fluxo): o drop é onde o bumbo/baixo ENTRA e fica
+  const subLo = Math.max(1, Math.round(30 / binHz));
+  const subHi = Math.max(subLo + 1, Math.round(120 / binHz));
+  const bassLevel = new Float32Array(n);
+  for (let f = 0; f < n; f++) {
+    const m = spec.mags[f]!;
+    let e = 0;
+    for (let i = subLo; i < subHi; i++) e += m[i]! * m[i]!;
+    bassLevel[f] = Math.sqrt(e);
+  }
   // remove a tendência local (deixa só os picos)
   const trend = movingAverage(env, 8);
   for (let i = 0; i < n; i++) env[i] = Math.max(0, env[i]! - trend[i]!);
@@ -155,6 +167,7 @@ export function onsetEnvelope(samples: Float32Array, sampleRate: number): OnsetE
     bands: bandEnvelopes as OnsetEnvelope['bands'],
     rate: sampleRate / hop,
     offsetS: (2048 / 2 + hop) / sampleRate,
+    bassLevel: normalize(bassLevel),
   };
 }
 
@@ -308,14 +321,127 @@ export function detectVariableTempo(beats: number[]): boolean {
   return false;
 }
 
-/** Estima o compasso (3/4, 4/4 ou 6/8) e os tempos fortes a partir da energia de ataque nas batidas. */
+function peakNear(arr: Float32Array, o: OnsetEnvelope, t: number, radius = 1): number {
+  const i = Math.round((t - o.offsetS) * o.rate);
+  let m = 0;
+  for (let k = -radius; k <= radius; k++) m = Math.max(m, arr[i + k] ?? 0);
+  return m;
+}
+
+/**
+ * Corrige trechos em que o rastreador travou no contratempo (chimbal entre os bumbos),
+ * comum em intros esparsas: lá o grave (bumbo/baixo) cai no MEIO das batidas detectadas.
+ * Para cada batida compara, numa janela de ±4 batidas, o ataque grave nas batidas × nos
+ * pontos médios. Trechos claramente no contratempo são refeitos estendendo a grade do
+ * trecho confiável vizinho (mesmo período), com cada batida ajustada ao pico de ataque
+ * mais próximo (±30 ms) — assim a junção não ganha batidas tortas.
+ */
+export function correctOffbeatPhase(beats: number[], o: OnsetEnvelope): number[] {
+  if (beats.length < 12) return beats;
+  const bass = o.bands[0];
+  const periods = beats.slice(1).map((t, i) => t - beats[i]!);
+  const median = [...periods].sort((a, b) => a - b)[Math.floor(periods.length / 2)]!;
+  const onAt = beats.map((t) => peakNear(bass, o, t));
+  const offAt = beats.map((t, i) => peakNear(bass, o, t + (periods[i] ?? periods[i - 1] ?? median) / 2));
+  const flagged: boolean[] = [];
+  const inPhase: boolean[] = [];
+  for (let i = 0; i < beats.length; i++) {
+    let on = 0;
+    let off = 0;
+    for (let k = Math.max(0, i - 4); k < Math.min(beats.length, i + 4); k++) {
+      on += onAt[k]!;
+      off += offAt[k]!;
+    }
+    flagged.push(off > 1.3 * on + 0.1);
+    inPhase.push(on > 2 * off + 0.1);
+  }
+  if (!flagged.some(Boolean)) return beats;
+  const snap = (t: number) => {
+    const c = Math.round((t - o.offsetS) * o.rate);
+    const r = Math.max(1, Math.round(0.03 * o.rate));
+    let best = -1;
+    let bestV = 0.1;
+    for (let k = c - r; k <= c + r; k++) {
+      const v = o.env[k] ?? 0;
+      if (v > bestV) {
+        bestV = v;
+        best = k;
+      }
+    }
+    return best < 0 ? t : best / o.rate + o.offsetS;
+  };
+  const stableFrom = (i: number, dir: 1 | -1) => {
+    for (let j = i; j >= 0 && j < beats.length; j += dir) {
+      let ok = true;
+      for (let k = 0; k < 4; k++) {
+        const q = j + dir * k;
+        // em fase E com intervalos regulares: a junção "recuperando" a fase não serve de âncora
+        if (!inPhase[q] || Math.abs((periods[q] ?? median) - median) > 0.03 * median) ok = false;
+      }
+      if (ok) return j;
+    }
+    return -1;
+  };
+  let out = [...beats];
+  let i = 0;
+  while (i < beats.length) {
+    if (!flagged[i]) {
+      i++;
+      continue;
+    }
+    let end = i;
+    while (end + 1 < beats.length && flagged[end + 1]) end++;
+    const after = stableFrom(end + 1, 1);
+    const before = stableFrom(i - 1, -1);
+    const anchor = after >= 0 && (before < 0 || after - end <= i - before) ? after : before;
+    if (anchor < 0) {
+      i = end + 1;
+      continue;
+    }
+    const dir = anchor > end ? -1 : 1;
+    // período medido só do lado confiável (a junção torta não entra na média)
+    const window = dir < 0 ? beats.slice(anchor, anchor + 9) : beats.slice(Math.max(0, anchor - 8), anchor + 1);
+    const local = window.length >= 3 ? (window.at(-1)! - window[0]!) / (window.length - 1) : median;
+    const from = dir < 0 ? beats[i]! - local / 2 : beats[anchor]!;
+    const to = dir < 0 ? beats[anchor]! : beats[end]! + local / 2;
+    const grid: number[] = [];
+    // grade pura a partir da âncora; o ajuste ao pico não realimenta o passo (sem deriva)
+    for (let n = 1; ; n++) {
+      const t = beats[anchor]! + dir * n * local;
+      if (dir < 0 ? t < Math.max(0, from) : t > to) break;
+      const s2 = snap(t);
+      grid.push(Math.abs(s2 - t) <= 0.02 ? s2 : t);
+    }
+    const lo = dir < 0 ? from : beats[anchor]!;
+    const hi = dir < 0 ? beats[anchor]! : to;
+    out = [...out.filter((t) => t <= lo + 1e-6 || t >= hi - 1e-6 || t === beats[anchor]), ...grid].sort((x, y) => x - y);
+    i = end + 1;
+  }
+  const clean: number[] = [];
+  for (const t of out) {
+    const prev = clean.at(-1);
+    if (prev !== undefined && t - prev <= 0.5 * median) continue;
+    if (prev !== undefined && t - prev > 1.5 * median) {
+      const k = Math.round((t - prev) / median);
+      for (let j = 1; j < k; j++) clean.push(prev + ((t - prev) * j) / k);
+    }
+    clean.push(t);
+  }
+  return clean;
+}
+
+/**
+ * Estima o compasso (3/4, 4/4 ou 6/8) e os tempos fortes. O tempo forte é onde entram
+ * juntos o grave (bumbo + nota do baixo) e a troca de acorde (fluxo na faixa média),
+ * não só o ataque geral: com bumbo em 1 e 3 e caixa em 2 e 4, o ataque geral empata.
+ */
 export function detectMeterAndDownbeats(beats: number[], o: OnsetEnvelope): { meter: 3 | 4 | 6; downbeats: number[] } {
   if (beats.length < 8) return { meter: 4, downbeats: beats.filter((_, i) => i % 4 === 0) };
   const strength = beats.map((t) => {
     const i = Math.round((t - o.offsetS) * o.rate);
     let s = 0;
     for (let k = -2; k <= 2; k++) s += o.env[i + k] ?? 0;
-    return s;
+    return s + 1.5 * peakNear(o.bands[0], o, t, 2) + 1.0 * peakNear(o.bands[1], o, t, 2);
   });
   const globalMean = mean(strength) || 1;
   let bestMeter: 3 | 4 | 6 = 4;
@@ -373,7 +499,81 @@ export function energyCurve(samples: Float32Array, sampleRate: number, stepS = 0
  * compassos) e dá nome pela energia relativa e posição. Drop = maior salto de
  * energia num início de compasso, depois de um trecho mais baixo.
  */
-export function findSections(downbeats: number[], energy: number[], stepS: number, durationS: number, beats: number[] = []): { sections: Section[]; drops: number[] } {
+/**
+ * Refina o instante do drop. A janela de 4 s de `findSections` acha a região certa mas
+ * espalha o pico: com subida/riser alto antes do drop, o maior salto médio cai 1–5 batidas
+ * antes. Aqui procura, entre as batidas vizinhas, a que tem o maior contraste CURTO
+ * (1 compasso antes × 1 compasso depois) de grave e de energia — o instante em que o
+ * bumbo/baixo entra de verdade —, com leve preferência pelo tempo forte.
+ */
+export function refineDropTime(
+  drop: number,
+  beats: number[],
+  downbeats: number[],
+  o: OnsetEnvelope,
+  energy: number[],
+  stepS: number,
+): number {
+  if (beats.length < 8) return drop;
+  const idx = beats.reduce((best, t, i) => (Math.abs(t - drop) < Math.abs(beats[best]! - drop) ? i : best), 0);
+  const period = (beats.at(-1)! - beats[0]!) / Math.max(1, beats.length - 1);
+  const bar = period * 4;
+  const level = o.bassLevel ?? o.bands[0];
+  // nível: o quadro f representa o CENTRO da sua janela (meia janela = offset − 1 salto)
+  const center = o.bassLevel ? o.offsetS - 1 / o.rate : o.offsetS;
+  // margem de meia janela: o ataque em t não pode vazar para a janela "antes"
+  const guard = o.bassLevel ? o.offsetS - 1 / o.rate : 0;
+  const bassMean = (a: number, b: number) => {
+    const i0 = Math.max(0, Math.round((a - center) * o.rate));
+    const i1 = Math.min(level.length, Math.round((b - center) * o.rate));
+    let s = 0;
+    for (let i = i0; i < i1; i++) s += level[i]!;
+    return i1 > i0 ? s / (i1 - i0) : 0;
+  };
+  const eMean = (a: number, b: number) => {
+    const i0 = Math.max(0, Math.floor(a / stepS));
+    const i1 = Math.max(i0 + 1, Math.min(energy.length, Math.floor(b / stepS)));
+    return mean(energy.slice(i0, i1));
+  };
+  const downSet = new Set(downbeats.map((d) => Math.round(d * 100)));
+  const cands: { t: number; bass: number; hit: number; energy: number }[] = [];
+  for (let i = Math.max(1, idx - 8); i <= Math.min(beats.length - 2, idx + 8); i++) {
+    const t = beats[i]!;
+    cands.push({
+      t,
+      bass: bassMean(t + guard, t + bar) - bassMean(t - bar, t - guard),
+      // a primeira batida do drop já é a forte: compara com a batida imediatamente anterior
+      hit: bassMean(t + guard, t + period) - bassMean(t - period, t - guard),
+      energy: eMean(t, t + bar) - eMean(t - bar, t),
+    });
+  }
+  // normaliza cada sinal pelo maior salto da vizinhança: um riser alto (ruído com grave)
+  // encolhe o salto absoluto do subgrave, mas ele continua sendo o maior ali
+  const maxBass = Math.max(1e-6, ...cands.map((c) => c.bass));
+  const maxEnergy = Math.max(1e-6, ...cands.map((c) => c.energy));
+  const maxHit = Math.max(1e-6, ...cands.map((c) => c.hit));
+  let best = drop;
+  let bestScore = -Infinity;
+  for (const c of cands) {
+    const score = c.bass / maxBass + 0.6 * (c.hit / maxHit) + 0.4 * (c.energy / maxEnergy) + (downSet.has(Math.round(c.t * 100)) ? 0.05 : 0);
+    if (score > bestScore) {
+      bestScore = score;
+      best = c.t;
+    }
+  }
+  return best;
+}
+
+export function findSections(
+  downbeats: number[],
+  energy: number[],
+  stepS: number,
+  durationS: number,
+  beats: number[] = [],
+  refineDrop?: (t: number) => number,
+  /** Nível médio do subgrave em [a, b): acha drops que um riser alto esconderia da energia total. */
+  bassMean?: (a: number, b: number) => number,
+): { sections: Section[]; drops: number[] } {
   const eAt = (a: number, b: number) => {
     const i0 = Math.floor(a / stepS);
     const i1 = Math.max(i0 + 1, Math.floor(b / stepS));
@@ -384,17 +584,22 @@ export function findSections(downbeats: number[], energy: number[], stepS: numbe
   const downSet = new Set(downbeats.map((d) => Math.round(d * 100)));
   const cand = (beats.length >= 8 ? beats : downbeats).filter((t) => t >= 4 && t <= durationS - 2);
   const hiE = percentile(energy, 75);
+  const bassJumps = bassMean ? cand.map((t) => bassMean(t, Math.min(durationS, t + 4)) - bassMean(Math.max(0, t - 4), t)) : [];
+  const maxBassJump = Math.max(1e-6, ...bassJumps);
+  const medE = percentile(energy, 50);
   const scored = cand
-    .map((t) => {
+    .map((t, i) => {
       const before = eAt(Math.max(0, t - 4), t);
       const after = eAt(t, Math.min(durationS, t + 4));
-      return { at: t, jump: after - before, after, score: after - before + (downSet.has(Math.round(t * 100)) ? 0.02 : 0) };
+      const bass = bassMean ? Math.max(0, bassJumps[i]!) / maxBassJump : 0;
+      return { at: t, jump: after - before, after, bass, score: after - before + 0.25 * bass + (downSet.has(Math.round(t * 100)) ? 0.02 : 0) };
     })
-    .filter((c) => c.jump > 0.12 && c.after >= hiE - 0.05)
+    // salto de energia geral OU entrada forte do grave (riser alto antes do drop encolhe o salto geral)
+    .filter((c) => (c.jump > 0.12 && c.after >= hiE - 0.05) || (c.bass >= 0.8 && c.jump > -0.02 && c.after >= medE))
     .sort((a, b) => b.score - a.score);
   const jumps: { at: number; jump: number }[] = [];
   for (const c of scored) if (jumps.every((j) => Math.abs(j.at - c.at) >= 8)) jumps.push({ at: c.at, jump: c.jump });
-  const drops = jumps.slice(0, 6).map((j) => j.at);
+  const drops = jumps.slice(0, 6).map((j) => (refineDrop ? refineDrop(j.at) : j.at));
 
   // seções: blocos de 4 compassos (ou 8 s se não houver compassos confiáveis), com um limite exatamente em cada drop
   const base: number[] = downbeats.length >= 8 ? downbeats.filter((_, i) => i % 4 === 0) : Array.from({ length: Math.ceil(durationS / 8) }, (_, i) => i * 8);
@@ -597,10 +802,21 @@ export function analyzeMusic(samples: Float32Array, sampleRate: number): MusicAn
     beats = trackBeats(o, bpm, 28);
     tempoVariable = detectVariableTempo(beats) || tempoVariable;
   }
+  // a regrade usa período constante: em andamento variável o rastreador já segue os ataques
+  if (!tempoVariable) beats = correctOffbeatPhase(beats, o);
   const { meter, downbeats } = detectMeterAndDownbeats(beats, o);
   const stepS = 0.25;
   const { energy, loudnessDb } = energyCurve(samples, sampleRate, stepS);
-  const { sections, drops } = findSections(downbeats, energy, stepS, durationS, beats);
+  const level = o.bassLevel!;
+  const levelCenter = o.offsetS - 1 / o.rate;
+  const bassMean = (a: number, b: number) => {
+    const i0 = Math.max(0, Math.round((a - levelCenter) * o.rate));
+    const i1 = Math.min(level.length, Math.round((b - levelCenter) * o.rate));
+    let sum = 0;
+    for (let i = i0; i < i1; i++) sum += level[i]!;
+    return i1 > i0 ? sum / (i1 - i0) : 0;
+  };
+  const { sections, drops } = findSections(downbeats, energy, stepS, durationS, beats, (t) => refineDropTime(t, beats, downbeats, o, energy, stepS), bassMean);
   const events = detectMusicEvents(o, energy, stepS, durationS, confidence, sections, drops);
   const onsetDensity = mean(Array.from(o.env).map((v) => (v > 0.3 ? 1 : 0))) * o.rate; // ataques/s
   const intensity = Math.round(Math.max(0, Math.min(100, 70 * mean(energy) + 6 * Math.min(5, onsetDensity))));
