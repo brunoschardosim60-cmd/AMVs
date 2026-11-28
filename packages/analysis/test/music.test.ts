@@ -200,3 +200,85 @@ describe('análise de música', () => {
     expect(a.meter).toBe(3);
   });
 });
+
+describe('fase das batidas e drop em arranjos reais', () => {
+  /**
+   * Intro esparsa (bumbo só no tempo 1, chimbal no contratempo), verso com bumbo/caixa,
+   * subida com caixa acelerando + riser de ruído, e drop com bumbo em todo tempo + baixo.
+   */
+  function arrangement(bpm: number, lead: number) {
+    const per = 60 / bpm;
+    const bars = { intro: 8, verse: 8, build: 4, drop: 8 };
+    const total = lead + (bars.intro + bars.verse + bars.build + bars.drop) * 4 * per + 1;
+    const out = new Float32Array(Math.round(total * SR));
+    let seed = 7;
+    const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647) * 2 - 1;
+    const add = (t: number, len: number, f: (i: number) => number) => {
+      const i0 = Math.round(t * SR);
+      for (let i = 0; i < len * SR && i0 + i < out.length; i++) out[i0 + i]! += f(i);
+    };
+    const kick = (t: number, g: number) => add(t, 0.3, (i) => g * Math.sin(2 * Math.PI * (50 + 90 * Math.exp(-i / SR * 30)) * (i / SR)) * Math.exp(-i / SR * 9));
+    const snare = (t: number, g: number) => add(t, 0.15, (i) => g * (0.7 * rnd() + 0.3 * Math.sin(2 * Math.PI * 190 * i / SR)) * Math.exp(-i / SR * 22));
+    // chimbal de verdade é agudo: ruído diferenciado (passa-altas), quase sem grave
+    let prev = 0;
+    const hat = (t: number, g: number) => add(t, 0.04, (i) => {
+      const n = rnd();
+      const v = n - prev;
+      prev = n;
+      return g * 0.5 * v * Math.exp(-i / SR * 80);
+    });
+    const beats: number[] = [];
+    let t = lead;
+    for (let b = 0; b < bars.intro; b++, t += 4 * per) for (let k = 0; k < 4; k++) {
+      beats.push(t + k * per);
+      if (k === 0) kick(t, 0.3);
+      hat(t + k * per + per / 2, 0.3);
+    }
+    for (let b = 0; b < bars.verse; b++, t += 4 * per) for (let k = 0; k < 4; k++) {
+      beats.push(t + k * per);
+      if (k % 2 === 0) kick(t + k * per, 0.7); else snare(t + k * per, 0.55);
+      hat(t + k * per + per / 2, 0.4);
+    }
+    const buildStart = t;
+    for (let b = 0; b < bars.build; b++, t += 4 * per) for (let k = 0; k < 4; k++) {
+      beats.push(t + k * per);
+      kick(t + k * per, 0.6);
+      const div = [1, 2, 4, 8][b]!;
+      for (let d = 0; d < div; d++) snare(t + k * per + (d * per) / div, 0.25 + (0.5 * (b * 4 + k)) / 16);
+    }
+    add(buildStart, t - buildStart, (i) => rnd() * Math.pow((0.35 * i) / ((t - buildStart) * SR), 2));
+    const drop = t;
+    for (let b = 0; b < bars.drop; b++, t += 4 * per) for (let k = 0; k < 4; k++) {
+      beats.push(t + k * per);
+      kick(t + k * per, 1);
+      if (k % 2 === 1) snare(t + k * per, 0.8);
+      hat(t + k * per + per / 2, 0.5);
+      if (k === 0) add(t, per, (i) => 0.25 * Math.sin(2 * Math.PI * 55 * i / SR) * Math.exp(-i / SR * 3));
+    }
+    let peak = 0;
+    for (const v of out) peak = Math.max(peak, Math.abs(v));
+    for (let i = 0; i < out.length; i++) out[i]! /= peak * 1.1;
+    return { samples: out, beats, drop, per };
+  }
+
+  for (const [bpm, lead] of [[140, 0.37], [100, 1.1]] as const) {
+    it(`${bpm} BPM: intro esparsa não trava no contratempo e o drop cai na entrada do grave`, () => {
+      const { samples, beats, drop, per } = arrangement(bpm, lead);
+      const a = analyzeMusic(samples, SR);
+      const err = (x: number) => Math.min(...beats.map((b) => Math.abs(b - x)));
+      const intro = a.beats.filter((x) => x >= lead + per && x < lead + 8 * 4 * per - per);
+      expect(intro.length).toBeGreaterThan(20);
+      // antes: toda a intro saía ~meio tempo fora (no chimbal)
+      expect(intro.filter((x) => err(x) > 0.06).length).toBeLessThanOrEqual(2);
+      // antes: o drop saía 1–5 batidas adiantado (no meio da subida)
+      expect(a.drops.some((d) => Math.abs(d - drop) < 0.06), `drops ${a.drops} real ${drop}`).toBe(true);
+      // tempos fortes no drop batem com o início de compasso real
+      const dropDownbeats = a.downbeats.filter((d) => d >= drop - 0.05 && d < drop + 8 * per);
+      expect(dropDownbeats.length).toBeGreaterThan(0);
+      for (const d of dropDownbeats) {
+        const bar = (d - drop) / (4 * per);
+        expect(Math.abs(bar - Math.round(bar))).toBeLessThan(0.05);
+      }
+    });
+  }
+});
