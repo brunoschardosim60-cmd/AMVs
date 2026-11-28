@@ -180,6 +180,7 @@ interface OutputStream {
   width?: number;
   height?: number;
   avg_frame_rate?: string;
+  r_frame_rate?: string;
   duration?: string;
   nb_read_frames?: string;
 }
@@ -283,7 +284,7 @@ async function validateVideoOutput(
 ): Promise<ExportValidation> {
   const probe = await env.runner.run('ffprobe', [
     '-v', 'error', '-count_frames',
-    '-show_entries', 'format=duration:stream=codec_type,codec_name,width,height,avg_frame_rate,duration,nb_read_frames',
+    '-show_entries', 'format=duration:stream=codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,duration,nb_read_frames',
     '-of', 'json', path,
   ], { signal });
   if (signal?.aborted) throw new CancelledError();
@@ -311,7 +312,13 @@ async function validateVideoOutput(
   if (video.width !== settings.width || video.height !== settings.height) {
     throw new RenderError(`Validação: resolução final ${video.width}×${video.height}, esperada ${settings.width}×${settings.height}.`);
   }
-  if (!outputFps || rationalDistance(outputFps, expectedFps) > 0.02) {
+  // `avg_frame_rate` do MP4 pode sair torto em alguns FFmpeg (6.x) quando o vídeo foi juntado
+  // de trechos curtos, mesmo com todos os carimbos de tempo exatos. Vale a taxa nominal OU a
+  // taxa medida (quadros decodificados ÷ duração); a contagem de quadros abaixo continua exigida.
+  const nominalFps = parseRational(video.r_frame_rate ?? '');
+  const measuredFps = Number.isFinite(frameCount) && frameCount > 0 ? { num: frameCount * 1e6, den: durationUs } : null;
+  const fpsMatches = [outputFps, nominalFps, measuredFps].some((candidate) => candidate && rationalDistance(candidate, expectedFps) <= 0.02);
+  if (!fpsMatches) {
     throw new RenderError(`Validação: FPS final (${video.avg_frame_rate ?? 'indisponível'}) diferente do solicitado (${expectedFps.num}/${expectedFps.den}).`);
   }
   const frameTolerance = Math.max(2, Math.ceil((expectedFps.num / expectedFps.den) * 0.1));
@@ -360,7 +367,7 @@ async function validateVideoOutput(
       ? [`Foram detectados ${freezes.length} possíveis congelamentos de imagem (≥2,5 s); podem ser pausas intencionais, então revise: ${freezes.map((item) => `${(item.startUs / 1e6).toFixed(2)}–${(item.endUs / 1e6).toFixed(2)} s`).join(', ')}.`]
       : []),
   ];
-  onLog(`\nValidação concluída: ${frameCount} frames, ${settings.width}x${settings.height}, ${outputFps.num}/${outputFps.den} fps, áudio sincronizado (${audioSyncDifferenceUs} us).`);
+  onLog(`\nValidação concluída: ${frameCount} frames, ${settings.width}x${settings.height}, ${expectedFps.num}/${expectedFps.den} fps, áudio sincronizado (${audioSyncDifferenceUs} us).`);
   return {
     durationUs,
     width: video.width!,
