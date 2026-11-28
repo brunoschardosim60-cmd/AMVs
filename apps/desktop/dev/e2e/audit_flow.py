@@ -14,7 +14,7 @@ with sync_playwright() as p:
     for t in ['Cenas','Falas','Legendas','Mídia']:
         tab(pg,t); audit(pg, f'aba {t}')
     pg.get_by_role('button', name='Gerar meu AMV').click(); pg.wait_for_timeout(600)
-    pg.get_by_role('button', name='Gerar', exact=True).click(); pg.wait_for_timeout(2500)
+    pg.get_by_role('button', name='Gerar AMV', exact=True).click(); pg.wait_for_timeout(2500)
     pg.get_by_role('button', name='Editar na timeline').click(); pg.wait_for_timeout(600)
     audit(pg,'após gerar')
     pg.get_by_role('button', name='Assistente', exact=False).first.click(); pg.wait_for_timeout(500)
@@ -27,7 +27,7 @@ with sync_playwright() as p:
     # clique num clipe da timeline
     pg.mouse.click(int(W*0.40), int(H*0.80)); pg.wait_for_timeout(500)
     audit(pg,'clipe selecionado'); pg.screenshot(path=f'/tmp/shots/sel_{W}.png')
-    pg.get_by_role('button', name='Exportar', exact=False).first.click(); pg.wait_for_timeout(700)
+    pg.get_by_role('button', name='Baixar vídeo').first.click(); pg.wait_for_timeout(700)
     pg.screenshot(path=f'/tmp/shots/export_{W}.png')
     print('Exportar dialog:', pg.inner_text('[role=dialog]')[:200].replace('\n',' | ') if pg.locator('[role=dialog]').count() else 'sem diálogo')
     print('LOGS', logs[:8])
