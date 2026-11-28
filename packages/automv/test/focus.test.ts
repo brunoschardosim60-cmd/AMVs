@@ -129,7 +129,8 @@ describe('foco na luta', () => {
     expect(clips.some(fromFightA)).toBe(true);
     expect(clips.some(fromFightB)).toBe(true);
     expect(clips.every((c) => fromFightA(c) || fromFightB(c))).toBe(true);
-    expect(clips.length).toBeGreaterThanOrEqual(80);
+    // cadência por frase (2/1/1, fills…): menos cortes que 1 por batida, mas ainda precisa das duas lutas
+    expect(clips.length).toBeGreaterThanOrEqual(50);
     expect(new Set(clips.map((c) => `${c.assetId}@${c.sourceInUs}`)).size).toBe(clips.length);
   });
 
@@ -197,7 +198,10 @@ describe('golpe na batida', () => {
     const { on, r } = run([ep], { focus: 'fight', hitSync: true });
     const v1 = on('V1');
     const synced = v1.filter((c) => c.reason?.includes('golpe na batida'));
-    expect(synced.length).toBeGreaterThan(v1.length * 0.6);
+    // planos mais longos que o resto do plano após o golpe recebem o golpe numa batida interna
+    const onBeat = v1.filter((c) => c.reason?.includes('golpe na batida') || c.reason?.includes('impacto sincronizado na batida interna'));
+    expect(onBeat.length).toBeGreaterThan(v1.length * 0.6);
+    expect(synced.length).toBeGreaterThan(v1.length * 0.25);
     for (const c of synced) {
       const off = peakOffset(c, ep);
       expect(Math.abs(off)).toBeLessThanOrEqual(1 / 30 + 1e-6);
@@ -392,7 +396,13 @@ describe('golpe na batida', () => {
       const eventCenterS = shot.startS + 0.5;
       expect(srcS(clip)).toBeGreaterThanOrEqual(shot.startS);
       expect(clip.sourceOutUs / S).toBeLessThanOrEqual(shot.endS);
-      expect((eventCenterS - srcS(clip)) / clip.speed).toBeCloseTo(clip.durationUs / S * 0.45, 2);
+      // o evento fica a ~45% do plano; quando o plano não cabe, encosta na borda sem cruzar o corte original
+      const srcLen = (clip.sourceOutUs - clip.sourceInUs) / S;
+      const lo = shot.startS + Math.min(0.08, Math.max(0, shot.endS - shot.startS - srcLen));
+      const expected = Math.max(lo, Math.min(shot.endS - srcLen, eventCenterS - srcLen * 0.45));
+      expect(srcS(clip)).toBeCloseTo(expected, 2);
+      expect(eventCenterS).toBeGreaterThanOrEqual(srcS(clip));
+      expect(eventCenterS).toBeLessThanOrEqual(clip.sourceOutUs / S);
     }
   });
 
