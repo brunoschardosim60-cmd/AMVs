@@ -37,9 +37,9 @@ export function MusicalMap({ analysis, range }: { analysis: MusicAnalysis; range
   return (
     <div className="mt-2 rounded-control border border-line-soft bg-base/70 p-2">
       <div className="mb-1 flex items-center justify-between gap-2 text-2xs">
-        <span className="font-medium text-ink-soft">Mapa musical · trecho selecionado</span>
+        <span className="font-medium text-ink-soft">Trecho escolhido</span>
         <span className="tnum text-muted">
-          {analysis.bpm} BPM · pulso {Math.round(analysis.bpmConfidence * 100)}% · {onsets.length} ataques
+          {analysis.bpm} BPM
         </span>
       </div>
       <svg viewBox={`0 0 ${W} ${H}`} role="img" aria-label="Mapa de energia, compassos e eventos musicais" className="h-24 w-full overflow-visible">
@@ -73,7 +73,7 @@ export function MusicalMap({ analysis, range }: { analysis: MusicAnalysis; range
             strokeWidth="1"
             opacity="0.45"
           >
-            <title>Ataque espectral · {event.band ?? 'banda não classificada'} · suporte heurístico {Math.round(event.confidence * 100)}%</title>
+            <title>Ataque · {Math.round(event.confidence * 100)}%</title>
           </line>
         ))}
         <polyline points={points} fill="none" stroke="#a98aff" strokeWidth="1.7" vectorEffect="non-scaling-stroke" />
@@ -98,16 +98,13 @@ export function MusicalMap({ analysis, range }: { analysis: MusicAnalysis; range
       </svg>
       <div className="flex flex-wrap gap-x-2 gap-y-1 text-[9px] text-muted">
         <span style={{ color: '#9ba8bd' }}>│ compassos</span>
-        <span style={{ color: EVENT_COLORS.onset }}>│ ataques por banda espectral</span>
-        <span style={{ color: EVENT_COLORS.impact }}>● acento grave</span>
+        <span style={{ color: EVENT_COLORS.onset }}>│ ataques</span>
+        <span style={{ color: EVENT_COLORS.impact }}>● acento</span>
         <span style={{ color: EVENT_COLORS.growth }}>▬ crescimento</span>
         <span style={{ color: EVENT_COLORS.pause }}>▬ pausa</span>
         <span style={{ color: EVENT_COLORS.drop }}>● drop</span>
         <span style={{ color: EVENT_COLORS['rhythm-change'] }}>● mudança de ritmo</span>
       </div>
-      <p className="mt-1 text-[9px] text-faint">
-        Energia normalizada e eventos locais; suporte é heurístico, não probabilidade. A análise não separa instrumentos nem detecta vocal.
-      </p>
     </div>
   );
 }

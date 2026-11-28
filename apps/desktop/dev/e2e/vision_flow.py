@@ -25,7 +25,7 @@ with sync_playwright() as p:
     # escolhe um personagem e gera
     dlg.get_by_role('button', name='Guerreiro laranja').click(); pg.wait_for_timeout(500)
     print('plano:', [l for l in dlg.inner_text().split('\n') if 'Só cenas' in l or 'Poucas' in l])
-    dlg.get_by_role('button', name='Gerar', exact=True).click(); pg.wait_for_timeout(4000)
+    dlg.get_by_role('button', name='Gerar AMV', exact=True).click(); pg.wait_for_timeout(4000)
     res = pg.locator('[role=dialog]').inner_text()
     print('RESULTADO:', [l for l in res.split('\n') if 'cenas' in l or 'Só achei' in l][:3])
     st = pg.evaluate("""() => { const s = window.__useApp.getState().session; const p = s.project; const v1 = p.tracks.find(t=>t.name==='V1').id;

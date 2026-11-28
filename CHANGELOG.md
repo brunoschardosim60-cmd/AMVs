@@ -1,5 +1,16 @@
 # Novidades
 
+## 0.10.2
+
+**Sincronia, ritmo de corte, tipografia legível e interface mais enxuta.**
+
+- **Batidas, compassos e drop no lugar certo (`@amv/analysis`, análise `m7`):** intros esparsas (bumbo só no tempo 1 + chimbal no contratempo) não travam mais o rastreador meio tempo fora — trechos no contratempo são refeitos a partir da grade confiável vizinha (`correctOffbeatPhase`). Tempos fortes passam a usar grave + troca de acorde (antes saíam 1 batida adiantados). O drop é refinado pela entrada do subgrave (`refineDropTime` + `bassLevel`), inclusive quando um riser alto esconde o salto de energia; em músicas de teste com gabarito, o drop saía 0,45–2,1 s adiantado e agora cai a ±10 ms.
+- **Ritmo por frase musical (`@amv/automv/rhythm-shaper`):** os cortes deixam de ser todos iguais (antes: 2 batidas, 2 batidas, 2 batidas… no drop inteiro). Padrões por compasso (2·1·1, 1·1·2, 2·2…), abertura de frase forte, "virada" no último compasso, aceleração antes do drop, golpe curto no tempo 1 do drop e trechos calmos alinhados ao compasso. Meias batidas só quando o contratempo realmente soa. Cortes quantizados com leve viés para o quadro anterior (imagem nunca atrasada em relação à batida).
+- **Efeitos com critério:** tremida fora do drop só em tempo forte/acento e no máximo 1 por compasso (antes ~40% dos clipes). Modo misturar volta a alternar episódios.
+- **Letra legível e coerente:** um estilo por seção da música (não muda palavra a palavra), mesma altura para o verso inteiro, cor da cena só no brilho/contorno (antes preenchia a letra com a cor do fundo), negativo só em fundo claro e "tela" só em fundo escuro, palavra presa no máximo 2,2 s, e a palavra entra no mesmo quadro do corte (nunca depois do canto).
+- **Exportação:** validação de FPS aceita a taxa nominal/medida — no FFmpeg 6.x o vídeo juntado de trechos era reprovado (29,93 fps "médio") mesmo com todos os quadros no tempo certo.
+- **Interface:** "Gerar meu AMV" sem jargão (Automático/Personalizar, "Incluir"), mapa musical sem notas técnicas, resultado com 4 números (duração, cortes, drop, golpes no tempo) e detalhes recolhidos, rodapé que não estoura e erro de transcrição em linguagem humana.
+
 ## 0.10.1
 
 **Auditoria prática real da Inteligência Criativa, conexão integral de todos os motores por corte na geração final e correção do bloqueio de `_bz2.pyd` no instalador Windows NSIS.**

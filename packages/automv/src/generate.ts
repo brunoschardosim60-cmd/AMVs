@@ -23,6 +23,7 @@ import { matchLyricsSemantics } from './lyric-matcher.js';
 import { lyricCueKey } from './lyric-cue-key.js';
 import { layoutLyrics } from './lyrics-layout.js';
 import { reliableBeatGrid } from './beat-confidence.js';
+import { shapeCutRhythm, shapesRhythm } from './rhythm-shaper.js';
 import { refineImpactEffects } from './impact-effects.js';
 import {
   buildSmartDuckingKeyframes,
@@ -478,6 +479,7 @@ export interface FootagePlan {
 
 const MIN_SHOT_S = 0.25;
 const MIX_SEQUENCE_DROP_BONUS = 0.5;
+const MIX_EPISODE_VARIETY_BONUS = 0.35;
 /** Quanto de imagem aproveitável (× duração do vídeo) a seleção de lutas procura ter. */
 const POOL_ROOM = 1.6;
 /**
@@ -1014,14 +1016,17 @@ function textClip(
     : preset === 'anime-impact' || preset === 'anime-katana' ? '#12070b'
       : preset === 'anime-gold-epic' ? '#1a0e04'
         : '#05070c';
-  const highlightColor = sceneAccent ?? (preset === 'anime-neon' ? '#ff4d9d'
+  // A cor dominante da cena vira só brilho/contorno externo (harmonia). Preencher a letra com
+  // ela deixava o texto da mesma cor do fundo (verde sobre verde) — ilegível.
+  const highlightColor = (preset === 'anime-neon' ? '#ff4d9d'
     : preset === 'anime-impact' || preset === 'anime-katana' ? '#ff5364'
       : preset === 'anime-manga' ? '#ffe047'
         : highlight ? '#fff0a6' : '#ffd166');
-  const gradientStartColor = sceneHighlight ?? (preset === 'anime-neon' ? '#e0ffff'
+  void sceneHighlight;
+  const gradientStartColor = (preset === 'anime-neon' ? '#e0ffff'
     : preset === 'anime-gold-epic' ? '#fff9d6'
       : highlight ? '#fff8cc' : '#ffe259');
-  const gradientEndColor = sceneAccent ?? (preset === 'anime-neon' ? '#38bdf8'
+  const gradientEndColor = (preset === 'anime-neon' ? '#38bdf8'
     : preset === 'anime-gold-epic' ? '#f59e0b'
       : highlight ? '#ffd166' : '#ff6b6b');
   const glowColor = sceneAccent ?? (preset === 'anime-neon' ? '#00d4ff'
@@ -1085,14 +1090,16 @@ function textClip(
   const heroItalic = preset === 'anime-blend' || preset === 'anime-gold-epic' || preset === 'lyrics-cinematic';
   const heroColor = preset === 'anime-blend'
     ? '#ffffff'
-    : sceneAccent ?? (preset === 'anime-impact' ? '#ff5c77' : preset === 'anime-katana' ? '#ffbe0b' : preset === 'anime-neon' ? '#ff4d9d' : preset === 'lyrics-cinematic' ? '#ffe066' : null);
+    : (preset === 'anime-impact' ? '#ff5c77' : preset === 'anime-katana' ? '#ffbe0b' : preset === 'anime-neon' ? '#ff4d9d' : preset === 'lyrics-cinematic' ? '#ffe066' : null);
   const heroTiltDeg = preset === 'anime-impact' || preset === 'anime-katana' ? -3 : 0;
   const blendMode: Clip['blendMode'] = !proFxOn
     ? 'normal'
+    // negativo só em fundo claro (vira letra escura legível); tela só em fundo escuro.
+    // Em tons médios os dois lavavam a letra.
     : preset === 'anime-blend'
-      ? ((scenePalette?.brightness ?? 0.5) >= 0.34 || isClimaxImpact ? 'difference' : 'screen')
+      ? ((scenePalette?.brightness ?? 0.5) >= 0.62 ? 'difference' : 'normal')
       : preset === 'anime-neon'
-        ? 'screen'
+        ? ((scenePalette?.brightness ?? 0.5) <= 0.3 ? 'screen' : 'normal')
         : (preset === 'anime-impact' && word && isClimaxImpact && (scenePalette?.brightness ?? 0) >= 0.62)
           ? 'difference'
           : 'normal';
@@ -1848,15 +1855,33 @@ function generateInner(project: Project, music: MusicInput, episodes: EpisodeInp
     splitFit({ ...sl, endS: cut });
     splitFit({ ...sl, startS: cut, isDrop: false, word: undefined });
   };
-  for (const sl of consolidatedVisualSlots) splitFit(sl);
+  // Frases rítmicas: varia a métrica dentro do compasso, acelera no fim da frase e antes do drop
+  // (sem isso o anti-cintilação deixava todos os cortes do drop com a mesma duração).
+  const shapedVisualSlots = shapesRhythm(opts.style) && reliableBeatGrid(m)
+    ? shapeCutRhythm(consolidatedVisualSlots, {
+      style: opts.style,
+      beats: m.beats.map((b) => b + beatOffsetS - range[0]).filter((b) => b >= -0.05 && b <= D + 0.05),
+      downbeats: m.downbeats.map((b) => b + beatOffsetS - range[0]).filter((b) => b >= -0.05 && b <= D + 0.05),
+      dropS: dropT,
+      durationS: D,
+      energyAt: (t) => energyAt(m, range[0] + t),
+      seed: opts.seed,
+      minCutS: style.minCutS,
+      onsets: (m.events ?? []).filter((e) => e.type === 'onset').map((e) => e.atS + beatOffsetS - range[0]),
+    })
+    : consolidatedVisualSlots;
+  for (const sl of shapedVisualSlots) splitFit(sl);
   // Quantiza todas as fronteiras à grade de frames. A mesma fronteira compartilhada
   // recebe sempre o mesmo arredondamento, evitando lacunas e sobreposições acumuladas.
   {
     const frameS = project.settings.fps.den / project.settings.fps.num;
     if (Number.isFinite(frameS) && frameS > 0) {
+      // leve viés para o quadro anterior: imagem um pouco adiantada em relação ao som é
+      // percebida como "no tempo"; atrasada, parece corte atrasado.
+      const q = (t: number) => (Math.round(t / frameS - 0.2) || 0) * frameS;
       for (const slot of fitSlots) {
-        const start = Math.round(slot.startS / frameS) * frameS;
-        const end = Math.round(slot.endS / frameS) * frameS;
+        const start = q(slot.startS);
+        const end = q(slot.endS);
         if (end - start >= frameS - 1e-9) {
           slot.startS = start;
           slot.endS = end;
@@ -1906,6 +1931,7 @@ function generateInner(project: Project, music: MusicInput, episodes: EpisodeInp
   };
 
   const RECENT_WINDOW = 6;
+  const candidateEpisodes = new Set(candidates.map((c) => c.ep.assetId)).size;
 
   const scoreCandidate = (
     sl: Slot,
@@ -2075,7 +2101,13 @@ function generateInner(project: Project, music: MusicInput, episodes: EpisodeInp
         }
       }
     }
-    return { breakdown, score: breakdown.total + dropSequenceBonus + creativeDirectorBonus };
+    // Modo misturar com vários episódios: um episódio ausente dos últimos planos ganha um
+    // empurrão leve — "cenas de vários pontos" não pode depender de empate no placar.
+    const recentEpisodes = new Set(history.slice(-6).map((item) => item.ep.assetId));
+    const mixVarietyBonus = opts.focus === 'mix' && candidateEpisodes >= 2 && history.length >= 4 && !recentEpisodes.has(c.ep.assetId)
+      ? MIX_EPISODE_VARIETY_BONUS
+      : 0;
+    return { breakdown, score: breakdown.total + dropSequenceBonus + creativeDirectorBonus + mixVarietyBonus };
   };
 
   const sequencePlan = planSequence(fitSlots, candidates, {
@@ -2238,6 +2270,12 @@ function generateInner(project: Project, music: MusicInput, episodes: EpisodeInp
   let hitSlots = 0;
   let speedRamps = 0;
   let lastImpactFxS = Number.NEGATIVE_INFINITY;
+  // tremida fora do drop: só em tempo forte ou acento real, no máximo uma por compasso
+  // (antes saía em quase metade dos clipes e virava ruído visual)
+  let lastShakeS = Number.NEGATIVE_INFINITY;
+  const barS = 4 * 60 / Math.max(40, m.bpm || 120);
+  const timelineDownbeats = m.downbeats.map((d) => d + beatOffsetS - range[0]);
+  const onDownbeat = (t: number) => timelineDownbeats.some((d) => Math.abs(d - t) < 0.06);
   let lastDecorativeTransitionS = Number.NEGATIVE_INFINITY;
   let prev: Candidate | null = null;
   let prevSlot: Slot | null = null;
@@ -2637,7 +2675,10 @@ function generateInner(project: Project, music: MusicInput, episodes: EpisodeInp
       if (editorialDirection !== 'cinematic') {
         effects.push(fx('rgb_split', { amount: editorialDirection === 'hype' ? 14 : 9, duration: 0.25 }));
       }
-    } else if (fxOn && editorialDirection !== 'cinematic' && hit && sl.energy >= 0.65 && hasVisualImpact) {
+    } else if (
+      fxOn && editorialDirection !== 'cinematic' && hit && sl.energy >= 0.65 && hasVisualImpact
+      && (onDownbeat(sl.startS) || sl.musicCue?.includes('acento')) && sl.startS - lastShakeS >= barS * 0.95
+    ) {
       const visualConfidence = Math.max(visual?.confidence ?? 0, c.shot.motion);
       const intensity = (editorialDirection === 'hype' ? 8 : 5) + Math.round(visualConfidence * (editorialDirection === 'hype' ? 12 : 8));
       effects.push(fx('shake', { intensity, frequency: 12, duration: Math.min(0.22, len) }));
@@ -2646,6 +2687,7 @@ function generateInner(project: Project, music: MusicInput, episodes: EpisodeInp
       }
     }
     if (effects.some((effect) => ['flash', 'shake', 'rgb_split'].includes(effect.effect)) || visualScaleKeyframes.length) lastImpactFxS = sl.startS;
+    if (effects.some((effect) => effect.effect === 'shake')) lastShakeS = sl.startS;
     const previousVision = prev ? visionOf(prev.ep, prev.shot) : undefined;
     const currentVision = visionOf(c.ep, c.shot);
     const transitionChoice = prev
@@ -2951,7 +2993,26 @@ function generateInner(project: Project, music: MusicInput, episodes: EpisodeInp
       cutsLog.find((cut) => timeS >= cut.startS && timeS < cut.startS + cut.len);
     const paletteAtTime = (timeS: number): SceneTypographyPalette | null =>
       cutAtTime(timeS)?.palette ?? null;
+    // A palavra entra no MESMO quadro do corte (sem "pipoco" 1 quadro depois)
+    const lyricFrameS = project.settings.fps.den / project.settings.fps.num;
+    const cutStarts = cutsLog.map((cut) => cut.startS).sort((a, b) => a - b);
+    // só antecipa (até 1 quadro): o texto nunca entra depois da palavra cantada
+    const snapToCut = (t: number) => {
+      const near = cutStarts.find((c) => c <= t + 1e-6 && t - c <= lyricFrameS + 1e-6);
+      return near ?? t;
+    };
+    // Uma identidade tipográfica por seção musical: o estilo só muda quando a música muda
+    // (verso → subida → drop), nunca palavra a palavra dentro do mesmo verso.
+    const sectionKeyAt = (timeS: number) => {
+      const sec = sectionAt(m, range[0] + timeS);
+      return sec ? `${sec.label}@${sec.startS}` : 'none';
+    };
+    const sectionOrder = [...new Set(m.sections.filter((sec) => sec.endS > range[0] && sec.startS < range[1]).map((sec) => `${sec.label}@${sec.startS}`))];
+    const sectionStyleIndex = (timeS: number) => Math.max(0, sectionOrder.indexOf(sectionKeyAt(timeS)));
+    const MAX_WORD_HOLD_S = 2.2;
+    const MAX_LINE_HOLD_S = 5.5;
     for (const [cueIdx, cue] of layoutLyrics(opts.lyrics, range, blocks).entries()) {
+      void cueIdx;
       const originalCue = opts.lyrics.find((item) => item.text === cue.text && item.startS - range[0] <= cue.startS + 1e-6 && item.endS - range[0] >= cue.endS - 1e-6);
       const cueKey = originalCue ? lyricCueKey(originalCue) : undefined;
       if (style.id === 'letra' && cueKey && timedWordCueKeys.has(cueKey)) continue;
@@ -2972,16 +3033,15 @@ function generateInner(project: Project, music: MusicInput, episodes: EpisodeInp
       let effectiveDisplayMode = opts.lyricDisplayMode ?? 'rhythmic-phrases';
       let effectiveCueStyle: LyricTypographyStyle = chosenLyricStyle;
       if (isDynamicTypo) {
+        const secIdx = sectionStyleIndex(cueMidS);
         if (cueNearDrop || cueEnergy >= 0.72 || cueRole === 'climax') {
           effectiveDisplayMode = 'kinetic-words';
-          const brightOrSubject = cueNearDrop || (activeCut?.palette?.brightness ?? 0.5) >= 0.36 || Boolean(activeCut?.hasSubject);
-          effectiveCueStyle = brightOrSubject
-            ? (cueIdx % 4 === 3 && activeCut?.hitAtS !== null ? 'anime-impact' : 'anime-blend')
-            : (cueIdx % 2 === 0 ? 'anime-impact' : 'anime-katana');
+          // clímax: bloco sólido e pesado (lê em qualquer fundo); o vazado fica só no verso do drop
+          effectiveCueStyle = cueNearDrop ? 'anime-blend' : secIdx % 2 === 0 ? 'anime-impact' : 'anime-katana';
         } else if (cueEnergy >= 0.45 || cueRole === 'build') {
           if (cueWordsCount <= 4 || cueImpact >= 0.68) {
             effectiveDisplayMode = 'kinetic-words';
-            effectiveCueStyle = cueIdx % 2 === 0 ? 'anime-katana' : 'anime-neon';
+            effectiveCueStyle = secIdx % 2 === 0 ? 'anime-katana' : 'anime-neon';
           } else {
             effectiveDisplayMode = 'rhythmic-phrases';
             effectiveCueStyle = (activeCut?.palette?.brightness ?? 0.5) < 0.36 ? 'anime-neon' : 'anime-gold-epic';
@@ -3028,19 +3088,17 @@ function generateInner(project: Project, music: MusicInput, episodes: EpisodeInp
             }
           }
 
+          const cuePalette = paletteAtTime(cueMidS);
           for (let i = 0; i < chunks.length; i++) {
-            const cStart = boundaries[i]!;
-            const cEnd = boundaries[i + 1]!;
+            const cStart = snapToCut(boundaries[i]!);
+            const cEnd = Math.min(i + 1 < chunks.length ? snapToCut(boundaries[i + 1]!) : boundaries[i + 1]!, cStart + MAX_WORD_HOLD_S);
             const cDur = cEnd - cStart;
             if (cDur < 0.08) continue;
             const hasDrop = dropT !== null && cStart <= dropT + 0.15 && cEnd >= dropT - 0.15;
             const chunkMidS = (cStart + cEnd) / 2;
             const chunkCut = cutAtTime(chunkMidS);
-            const chunkPreset: LyricTypographyStyle = isDynamicTypo && hasDrop
-              ? 'anime-blend'
-              : isDynamicTypo && chunkCut?.hitAtS !== null && i % 2 === 1
-                ? 'anime-impact'
-                : kineticPreset;
+            void chunkCut;
+            const chunkPreset: LyricTypographyStyle = kineticPreset;
             const kineticReason = lyricSceneMatch ? `Palavra da letra · ${lyricSceneMatch.lyricMatchReason}` : 'Palavra da letra';
             cmds.push({
               type: 'clip.add',
@@ -3059,7 +3117,8 @@ function generateInner(project: Project, music: MusicInput, episodes: EpisodeInp
                 undefined,
                 opts.useEffects,
                 false,
-                paletteAtTime(chunkMidS),
+                // mesma paleta/posição para o verso inteiro: a letra não "pula" de altura a cada palavra
+                cuePalette,
               ),
             });
           }
@@ -3073,8 +3132,12 @@ function generateInner(project: Project, music: MusicInput, episodes: EpisodeInp
         type: 'clip.add',
         clip: textClip(
           text.id,
-          cue.startS,
-          cueDur,
+          snapToCut(cue.startS),
+          // não deixa o verso parado no fim de uma frase longa, mas nunca corta palavra cantada
+          Math.min(
+            cueDur - (snapToCut(cue.startS) - cue.startS),
+            Math.max(2.4, Math.min(MAX_LINE_HOLD_S, 1.2 + cueWordsCount * 0.55), (cue.words?.at(-1)?.endS ?? cue.startS) - cue.startS + 0.6),
+          ),
           cue.text,
           H,
           'line',
