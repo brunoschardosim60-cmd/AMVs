@@ -34,7 +34,7 @@ dependencies = [
 
 [[package]]
 name = "amv-studio"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "keyring",
  "serde",
