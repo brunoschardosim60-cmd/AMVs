@@ -135,6 +135,7 @@ export function GenerateDialog({
   const [result, setResult] = useState<{
     warnings: string[];
     text: string;
+    stats?: { cuts: number; dropS: number | null; durationS: number; hits: number; voices: number; styleLabel: string };
     brief: ReturnType<typeof buildCreativeBrief>;
     storyboard: ReturnType<typeof reviewGeneratedAssembly>['storyboard'];
     alignment: ReturnType<typeof reviewGeneratedAssembly>['alignment'];
@@ -1244,7 +1245,8 @@ export function GenerateDialog({
             }
           } catch (error) {
             if ((error as Error).name === 'AbortError') throw error;
-            automaticSpeechWarnings.push(`Não consegui transcrever ${episodeInput.name}: ${(error as Error).message}`);
+            console.warn('transcrição falhou', episodeInput.name, error);
+            automaticSpeechWarnings.push(`Falas de ${episodeInput.name} não transcritas (reconhecimento de voz indisponível agora). Usei só as legendas existentes.`);
           }
           completed++;
         }
@@ -1574,6 +1576,14 @@ export function GenerateDialog({
       setResult({
         warnings: r.warnings,
         text: summaryText,
+        stats: {
+          cuts: s.cuts,
+          dropS: s.drop,
+          durationS: s.musicRange[1] - s.musicRange[0],
+          hits: s.hitsSynced,
+          voices: s.voices,
+          styleLabel: STYLES.find((item) => item.id === effectiveStyleId)?.label ?? '',
+        },
         brief,
         storyboard: editorialReview.storyboard,
         alignment: editorialReview.alignment,
@@ -1769,24 +1779,24 @@ export function GenerateDialog({
   }
 
   if (result) {
+    const stat = (value: string, label: string) => (
+      <div className="rounded-md bg-raised px-3 py-2">
+        <strong className="tnum block text-base text-ink">{value}</strong>
+        <span className="text-2xs text-muted">{label}</span>
+      </div>
+    );
     return (
       <Dialog
-        title="AMV gerado"
+        title="AMV pronto"
         onClose={onClose}
-        width="w-[720px]"
+        width="w-[760px]"
         footer={
           <>
             <Button variant="ghost" onClick={() => setResult(null)}>
               Mudar opções
             </Button>
-            <Button variant="ghost" onClick={() => {
-              setResult(null);
-              setPreviewDirectionOpen(true);
-            }}>
-              Rever Direção Criativa
-            </Button>
             <Button icon={<Wand2 size={15} />} disabled={busy} onClick={() => generate(seed + 7)}>
-              Gerar outra versão
+              Outra versão
             </Button>
             <Button onClick={() => {
               useEditor.getState().setPlayhead(0);
@@ -1806,106 +1816,80 @@ export function GenerateDialog({
         }
       >
         <div className="max-h-[68vh] space-y-3 overflow-y-auto pr-1">
-          <div>
-            <p className="text-sm text-ink">{result.text}</p>
-            <p className="mt-1 text-2xs text-muted">Ctrl+Z desfaz; versão anterior salva em Versões.</p>
-          </div>
-
-          {result.tournament && (
-            <section className="rounded-md border border-violet/40 bg-violet/10 p-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <Sparkles size={14} className="text-violet-strong" />
-                  <h3 className="text-xs font-semibold text-ink">{result.tournament.winnerLabel}</h3>
-                </div>
-                <span className="tnum rounded-full border border-violet/50 bg-base/80 px-2.5 py-0.5 text-xs font-bold text-violet-strong">
-                  {result.tournament.score.total.toFixed(0)}/100
-                </span>
-              </div>
-              <div className="mt-2 grid grid-cols-5 gap-1.5 text-center text-[10px]">
-                <div className="rounded bg-base/70 px-1.5 py-1">
-                  <span className="block text-muted">Técnica</span>
-                  <strong className="tnum text-ink">{result.tournament.score.technical}/28</strong>
-                </div>
-                <div className="rounded bg-base/70 px-1.5 py-1">
-                  <span className="block text-muted">Sincronia</span>
-                  <strong className="tnum text-ink">{result.tournament.score.sync}/24</strong>
-                </div>
-                <div className="rounded bg-base/70 px-1.5 py-1">
-                  <span className="block text-muted">Diversidade</span>
-                  <strong className="tnum text-ink">{result.tournament.score.diversity}/20</strong>
-                </div>
-                <div className="rounded bg-base/70 px-1.5 py-1">
-                  <span className="block text-muted">Arco 3 atos</span>
-                  <strong className="tnum text-ink">{result.tournament.score.narrative}/16</strong>
-                </div>
-                <div className="rounded bg-base/70 px-1.5 py-1">
-                  <span className="block text-muted">Fusão</span>
-                  <strong className="tnum text-ink">{result.tournament.score.multimodal}/12</strong>
-                </div>
-              </div>
-              {result.tournament.unifiedHighlights.length > 0 && (
-                <ul className="mt-2 space-y-1 text-2xs text-ink-soft">
-                  {result.tournament.unifiedHighlights.map((item) => (
-                    <li key={item}>• {item}</li>
-                  ))}
-                </ul>
-              )}
-            </section>
+          {result.stats && (
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+              {stat(`${Math.round(result.stats.durationS)} s`, result.stats.styleLabel || 'duração')}
+              {stat(String(result.stats.cuts), 'cortes na batida')}
+              {stat(result.stats.dropS !== null ? mmss(result.stats.dropS) : '—', 'drop')}
+              {stat(String(result.stats.hits), 'golpes no tempo')}
+            </div>
           )}
-
-          <section className="rounded-md border border-line-soft p-3">
-            <div className="flex items-center justify-between gap-2">
-              <h3 className="text-xs font-semibold text-ink">Revisão &amp; Auto-reparo · {result.brief.title}</h3>
-              <span className="text-2xs text-muted">{result.review.high} críticos · {result.review.medium} médios · {result.review.low} leves</span>
-            </div>
-            <div className="mt-2 flex flex-wrap gap-1.5 text-2xs text-muted">
-              <span className="rounded bg-raised px-2 py-0.5">{result.brief.preferences.durationS}s</span>
-              <span className="rounded bg-raised px-2 py-0.5">{result.brief.evidence.scenes} cenas</span>
-              <span className="rounded bg-raised px-2 py-0.5">{result.brief.evidence.bpmConfidence}% BPM</span>
-            </div>
-            {result.review.repairsApplied.length > 0 && (
-              <p className="mt-2 rounded bg-ok/10 px-2 py-1 text-xs text-ok">Auto-corrigido: {result.review.repairsApplied.join(' · ')}</p>
-            )}
-            {result.review.issues.length > 0 ? (
-              <ul className="mt-2 space-y-1 text-xs text-ink-soft">
-                {result.review.issues.map((issue, index) => (
-                  <li key={issue.startUs + ':' + issue.type + ':' + index}>
-                    <span className="tnum text-muted">{mmss(issue.startUs / S)}</span> · <strong>{issue.type}</strong> — {issue.suggestion}
-                  </li>
-                ))}
-              </ul>
-            ) : (
-              <p className="mt-2 text-xs text-ink-soft">Nenhum problema objetivo pendente.</p>
-            )}
-          </section>
-
-          <details className="rounded-md border border-line-soft p-2.5 text-xs">
-            <summary className="cursor-pointer font-medium text-ink-soft">Storyboard e detalhes ({result.storyboard.length} partes)</summary>
-            <ol className="mt-2 space-y-1.5">
-              {result.storyboard.slice(0, 7).map((beat, index) => (
-                <li key={beat.role + ':' + beat.startS + ':' + index} className="rounded border border-line-soft p-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold text-ink">{index + 1}. {beat.label}</span>
-                    <span className="tnum text-2xs text-muted">{mmss(beat.startS)}–{mmss(beat.endS)}</span>
-                  </div>
-                  {beat.scenes.length > 0 && (
-                    <p className="mt-1 truncate text-2xs text-muted">
-                      {beat.scenes.slice(0, 3).map((s) => `${s.source} (${mmss(s.sourceTimeS)})`).join(' · ')}
-                    </p>
-                  )}
+          {result.review.issues.length > 0 && (
+            <ul className="space-y-1 rounded-md border border-line-soft p-3 text-xs text-ink-soft">
+              {result.review.issues.map((issue, index) => (
+                <li key={issue.startUs + ':' + issue.type + ':' + index}>
+                  <span className="tnum text-muted">{mmss(issue.startUs / S)}</span> · {issue.suggestion}
                 </li>
               ))}
-            </ol>
+            </ul>
+          )}
+          {result.warnings.length > 0 && (
+            <ul className="space-y-1 rounded-md border border-warn/30 bg-warn/10 p-3 text-xs text-ink-soft">
+              {result.warnings.map((w) => (
+                <li key={w}>{w}</li>
+              ))}
+            </ul>
+          )}
+          <details className="rounded-md border border-line-soft p-2.5 text-xs">
+            <summary className="cursor-pointer font-medium text-ink-soft">Detalhes</summary>
+            <div className="mt-2 space-y-3">
+              <p className="text-ink-soft">{result.text}</p>
+              {result.tournament && (
+                <div>
+                  <p className="mb-1 text-2xs text-muted">
+                    {result.tournament.winnerLabel} · nota {result.tournament.score.total.toFixed(0)}/100
+                  </p>
+                  <div className="grid grid-cols-5 gap-1.5 text-center text-[10px]">
+                    {([
+                      ['Técnica', result.tournament.score.technical, 28],
+                      ['Sincronia', result.tournament.score.sync, 24],
+                      ['Variedade', result.tournament.score.diversity, 20],
+                      ['Narrativa', result.tournament.score.narrative, 16],
+                      ['Fusão', result.tournament.score.multimodal, 12],
+                    ] as const).map(([label, value, max]) => (
+                      <div key={label} className="rounded bg-raised px-1.5 py-1">
+                        <span className="block text-muted">{label}</span>
+                        <strong className="tnum text-ink">{value}/{max}</strong>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {result.review.repairsApplied.length > 0 && (
+                <p className="text-2xs text-ok">Corrigido automaticamente: {result.review.repairsApplied.join(' · ')}</p>
+              )}
+              {result.storyboard.length > 0 && (
+                <ol className="space-y-1">
+                  {result.storyboard.slice(0, 7).map((beat, index) => (
+                    <li key={beat.role + ':' + beat.startS + ':' + index} className="flex items-center justify-between gap-2 rounded border border-line-soft px-2 py-1">
+                      <span className="text-ink">{index + 1}. {beat.label}</span>
+                      <span className="tnum text-2xs text-muted">{mmss(beat.startS)}–{mmss(beat.endS)}</span>
+                    </li>
+                  ))}
+                </ol>
+              )}
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-2xs text-muted">Ctrl+Z desfaz · a versão anterior fica em Versões.</span>
+                <Button size="sm" variant="ghost" onClick={() => {
+                  setResult(null);
+                  setPreviewDirectionOpen(true);
+                }}>
+                  Rever direção criativa
+                </Button>
+              </div>
+            </div>
           </details>
         </div>
-        {result.warnings.length > 0 && (
-          <ul className="mt-3 space-y-1 rounded-md border border-warn/30 bg-warn/10 p-3 text-xs text-ink-soft">
-            {result.warnings.map((w) => (
-              <li key={w}>{w}</li>
-            ))}
-          </ul>
-        )}
       </Dialog>
     );
   }
@@ -1969,11 +1953,11 @@ export function GenerateDialog({
               disabled={!music || ready.length === 0 || !analysisReadiness.canGenerate || busy || lyricsSyncing}
               onClick={() => setPreviewDirectionOpen(true)}
             >
-              Prévia da Direção
+              Prévia
             </Button>
           )}
           <Button variant="primary" icon={<Wand2 size={15} />} disabled={!music || ready.length === 0 || !analysisReadiness.canGenerate || busy || lyricsSyncing || (localizedRange !== undefined && localizedRange.clipIds.length === 0)} onClick={() => void generate(seed)}>
-            {localizedRange ? 'Gerar alternativa' : directorMode === 'autonomous' ? 'Gerar melhor AMV' : 'Gerar e revisar'}
+            {localizedRange ? 'Gerar alternativa' : directorMode === 'autonomous' ? 'Gerar AMV' : 'Gerar e revisar'}
           </Button>
         </>
       }
@@ -2052,7 +2036,7 @@ export function GenerateDialog({
             </span>
           </div>
           {localizedCandidates.length > 0 && (
-            <p className="mt-2 text-2xs text-muted">As alternativas existentes ficam vinculadas ao intervalo e à versão do projeto em que foram geradas; se a timeline mudar, gere uma nova.</p>
+            <p className="mt-2 text-2xs text-muted">Se a timeline mudar, gere alternativas novas.</p>
           )}
         </div>
       )}
@@ -2066,7 +2050,7 @@ export function GenerateDialog({
               className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${directorMode === 'autonomous' ? 'bg-violet text-white shadow-sm' : 'text-ink-soft hover:bg-raised'}`}
             >
               <Sparkles size={13} />
-              Modo Livre · Diretor Mestre
+              Automático
             </button>
             <button
               type="button"
@@ -2074,13 +2058,11 @@ export function GenerateDialog({
               onClick={() => setDirectorMode('manual')}
               className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${directorMode === 'manual' ? 'bg-raised font-semibold text-ink border border-line' : 'text-muted hover:text-ink'}`}
             >
-              Personalizar Manualmente
+              Personalizar
             </button>
           </div>
-          <span className="text-2xs text-ink-soft">
-            {directorMode === 'autonomous'
-              ? 'Unifica batida, tipografia mesclada ao vídeo, falas, recortes e golpes, testa 5 variações e entrega a melhor.'
-              : 'Ajuste manual completo de estilo, tipografia fixa, cadência e ênfases.'}
+          <span className="text-2xs text-muted">
+            {directorMode === 'autonomous' ? 'Testa várias versões e entrega a melhor.' : 'Você escolhe estilo, ritmo e tipografia.'}
           </span>
         </div>
       )}
@@ -2143,9 +2125,11 @@ export function GenerateDialog({
             <div className="space-y-2 rounded-control border border-line-soft p-3">
               <div className="flex items-center justify-between gap-2">
                 <p className="text-xs font-medium text-ink-soft">Letra da música (opcional)</p>
-                <span className="rounded bg-violet/15 px-2 py-0.5 text-[10px] font-medium text-violet-strong">
-                  {lyrics ? `${lyrics.cues.length} linhas prontas` : 'Tipografia dinâmica por seção'}
-                </span>
+                {lyrics && (
+                  <span className="rounded bg-violet/15 px-2 py-0.5 text-[10px] font-medium text-violet-strong">
+                    {lyrics.cues.length} linhas prontas
+                  </span>
+                )}
               </div>
               <textarea
                 disabled={lyricsSyncing}
@@ -2156,7 +2140,7 @@ export function GenerateDialog({
                   setLyrics(null);
                   setLyricSceneMatches({});
                 }}
-                placeholder="Deixe vazio para extrair automaticamente da música, ou cole a letra / .LRC aqui..."
+                placeholder="Cole a letra ou um .LRC — ou deixe vazio"
                 rows={3}
               />
               <div className="flex flex-wrap items-center gap-1.5">
@@ -2209,29 +2193,16 @@ export function GenerateDialog({
               </ul>
             </div>
 
-            <div className="space-y-2.5 rounded-control border border-violet/35 bg-violet/10 p-3 text-xs">
-              <div className="flex items-center justify-between gap-2">
-                <span className="flex items-center gap-1.5 font-semibold text-ink">
-                  <Sparkles size={14} className="text-violet-strong" />
-                  O que o Diretor Mestre vai unificar
-                </span>
-                <span className="rounded bg-base/80 px-2 py-0.5 text-[10px] font-semibold text-violet-strong">
-                  Torneio de 5 candidatos
-                </span>
-              </div>
-              <ul className="space-y-1 text-2xs text-ink-soft">
-                <li>• <strong>Rigor visual rápido:</strong> filtra créditos, fumaça vazia e clones visuais por assinatura espacial em paralelo.</li>
-                <li>• <strong>Tipografia viva em 3 atos:</strong> versos editoriais na intro → katana/neon na subida → <em>blend</em> vazado + recorte V2 de personagem no drop.</li>
-                <li>• <strong>Áudio &amp; Fala integrados:</strong> {fights.length > 0 ? `${fights.length} luta(s) detectada(s) · ` : ''}isolamento vocal nas falas sem atropelar o refrão + sons reais dos golpes cravados na batida.</li>
-              </ul>
-              <div className="grid grid-cols-1 gap-1.5 border-t border-violet/20 pt-2.5 sm:grid-cols-2">
+            <div className="space-y-2 rounded-control border border-line-soft p-3 text-xs">
+              <p className="text-xs font-medium text-ink-soft">3. Incluir</p>
+              <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
                 <label className="flex items-center gap-2 text-xs text-ink">
                   <input type="checkbox" className="accent-violet" checked={showText} onChange={(e) => setShowText(e.target.checked)} />
-                  Letras &amp; legendas mescladas
+                  Letra e legendas na tela
                 </label>
                 <label className="flex items-center gap-2 text-xs text-ink">
                   <input type="checkbox" className="accent-violet" checked={autonomousSpeech} onChange={(e) => setAutonomousSpeech(e.target.checked)} />
-                  Falas dramáticas dos personagens
+                  Falas dos personagens
                 </label>
                 <label className="flex items-center gap-2 text-xs text-ink">
                   <input
@@ -2243,7 +2214,7 @@ export function GenerateDialog({
                       if (e.target.checked && sfxMode === 'off') setSfxMode('hits-only');
                     }}
                   />
-                  Sons reais dos golpes &amp; impactos
+                  Sons dos golpes
                 </label>
                 {hasTwoAudio && autonomousSpeech && (
                   <label className="flex items-center gap-1.5 text-xs text-ink-soft">
