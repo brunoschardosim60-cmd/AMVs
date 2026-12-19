@@ -204,7 +204,8 @@ export function encodingArgs(enc: VideoEncoding, fps: Rational): string[] {
     ...(rate === 'bitrate' ? rateArgs : ['-crf', String(crf)]),
     '-pix_fmt', 'yuv420p', ...(enc.codec === 'h264' ? ['-profile:v', 'high'] : (enc.container ?? 'mp4') === 'mp4' ? ['-tag:v', 'hvc1'] : []),
     '-g', g,
-    ...(enc.codec === 'h265' ? ['-x265-params', 'log-level=error'] : []),
+    // aq-mode 3 dá mais bits às áreas escuras e degradês: anime escuro sem "faixas" (banding)
+    ...(enc.codec === 'h265' ? ['-x265-params', 'log-level=error:aq-mode=3'] : ['-x264-params', 'aq-mode=3']),
   ];
 }
 
@@ -279,12 +280,12 @@ function whipOffsetExpr(layer: Layer, windowStartUs: number, scale: number, widt
     : `${-direction}*${distance}*(1-${progress})`;
 }
 
-function zoomThroughExpr(layer: Layer, windowStartUs: number): string | null {
+function zoomThroughExpr(layer: Layer, windowStartUs: number, timeVar = 'it'): string | null {
   const transition = layer.transition;
   if (!transition || transition.transition !== 'zoom_through' || transition.durationUs <= 0) return null;
   const durationS = transition.durationUs / 1e6;
   const phaseStartS = (windowStartUs - layer.transitionStartUs) / 1e6;
-  const progress = curveExpr(`(it+${n(phaseStartS)})/${n(durationS)}`, 'ease-in-out');
+  const progress = curveExpr(`(${timeVar}+${n(phaseStartS)})/${n(durationS)}`, 'ease-in-out');
   const intensity = Math.min(1, Math.max(0.15, transitionNumber(transition, 'intensity', 0.55)));
   return layer.underlay
     ? `(1+${n(intensity * 0.75)}*(${progress})*(${progress}))`
@@ -378,6 +379,8 @@ export function windowArgs(o: WindowInput): WindowJob {
     const chain: string[] = [];
     let srcW = W;
     let srcH = H;
+    /** Zoom por keyframes já aplicado com subpixel (perspective); não reaplica com scale por quadro. */
+    let smoothScaleKeyframes: string | null = null;
 
     let textBaked = false;
     if (c.text) {
@@ -457,10 +460,31 @@ export function windowArgs(o: WindowInput): WindowJob {
       const LW = even(cw * fit * effectiveScale * kx);
       const LH = even(ch * fit * effectiveScale * kx);
       chain.push(`scale=${LW}:${LH}:flags=lanczos`, 'setsar=1');
-      const baseZ = zoomExpr(c, `it+${n(Ls)}`);
-      const zt = zoomThroughExpr(layer, w.startUs);
-      const z = baseZ && zt ? `(${baseZ})*(${zt})` : baseZ ?? zt;
-      if (z) chain.push(`zoompan=z='${z}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=${LW}x${LH}:fps=${FPS}`);
+      // Zoom suave com precisão de subpixel: o zoompan (e o scale por quadro) arredonda o recorte
+      // para pixels inteiros a cada quadro e o zoom lento "treme" (medido: ~0,7 px de solavanco por
+      // quadro contra 0,04 px aqui). O perspective interpola a posição exata de cada quadro.
+      const localT = `in*${fps.den}/${fps.num}`;
+      const baseZ = zoomExpr(c, `${localT}+${n(Ls)}`);
+      const zt = zoomThroughExpr(layer, w.startUs, localT);
+      const kfFrames = c.keyframes['transform.scale'];
+      const kfBase = Math.max(tr.scale, shakeOverscan);
+      const kfZoomInOnly = !!kfFrames?.length && kfFrames.every((frame) => frame.value >= kfBase * 0.999) && tr.scale >= kfBase * 0.999;
+      const coversFrame = LW >= W - 2 && LH >= H - 2;
+      const noRotation = !tr.rotation && !c.keyframes['transform.rotation']?.length;
+      if (kfZoomInOnly && coversFrame && noRotation) {
+        smoothScaleKeyframes = `(${keyframeExpr(kfFrames, tr.scale, `${localT}+${n(Ls)}`)})/${n(kfBase)}`;
+      }
+      const zoomParts = [baseZ, zt, smoothScaleKeyframes].filter((part): part is string => !!part);
+      if (zoomParts.length) {
+        const z = zoomParts.map((part) => `(${part})`).join('*');
+        const half = (axis: 'W' | 'H') => `${axis}/2/max(1,${z})`;
+        const lo = (axis: 'W' | 'H') => `${axis}/2-${half(axis)}`;
+        const hi = (axis: 'W' | 'H') => `${axis}/2+${half(axis)}`;
+        chain.push(
+          `perspective=x0='${lo('W')}':y0='${lo('H')}':x1='${hi('W')}':y1='${lo('H')}':x2='${lo('W')}':y2='${hi('H')}':x3='${hi('W')}':y3='${hi('H')}'`
+            + `:interpolation=${o.enc.quality >= 2 ? 'cubic' : 'linear'}:eval=frame`,
+        );
+      }
       const lutPath = o.colorLutPath?.(c);
       if (lutPath) {
         const escapedPath = lutPath.replace(/\\/g, '/').replace(/:/g, '\\:').replace(/'/g, "\\'");
@@ -506,7 +530,7 @@ export function windowArgs(o: WindowInput): WindowJob {
         : n((tr.rotation * Math.PI) / 180, 6);
       chain.push(`rotate=a='${angle}':ow=rotw(${maxAngle}):oh=roth(${maxAngle}):c=none`);
     }
-    const scaleFrames = c.text ? undefined : c.keyframes['transform.scale'];
+    const scaleFrames = c.text || smoothScaleKeyframes ? undefined : c.keyframes['transform.scale'];
     if (scaleFrames?.length) {
       const scale = keyframeExpr(scaleFrames, tr.scale, `n*${fps.den}/${fps.num}+${n(Ls)}`);
       const baseScaleRef = c.text ? tr.scale : Math.max(tr.scale, Math.max(0, ...c.effects.filter((f) => f.enabled && f.effect === 'shake').map((f) => param(f, 'intensity'))) > 0 ? 1 + Math.min(0.14, (Math.max(0, ...c.effects.filter((f) => f.enabled && f.effect === 'shake').map((f) => param(f, 'intensity'))) * 2.2) / Math.max(1, Math.min(P.width, P.height))) : 1);

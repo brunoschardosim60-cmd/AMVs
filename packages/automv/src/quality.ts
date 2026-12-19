@@ -292,15 +292,30 @@ export function evaluateAudiovisualQuality(input: QualityInputs): QualityReport 
       }
     }
     const reportedRepeatIds = new Set<string>();
+    // Repetição que o público percebe: os mesmos quadros duas vezes, ou o mesmo plano/enquadramento
+    // voltando longe dali. Dois trechos diferentes de um plano longo usados em seguida (ou o
+    // campo/contracampo de um diálogo) são a mesma cena andando, não um "loop".
+    const perceivedRepeat = (occurrences: Clip[], farUs: number, checkOverlap: boolean) => {
+      const sorted = [...occurrences].sort((a, b) => a.timelineStartUs - b.timelineStartUs);
+      for (let i = 0; i < sorted.length; i++) {
+        for (let j = i + 1; j < sorted.length; j++) {
+          const a = sorted[i]!;
+          const b = sorted[j]!;
+          if (checkOverlap && a.sourceInUs < b.sourceOutUs - 100_000 && b.sourceInUs < a.sourceOutUs - 100_000) return true;
+          if (j === i + 1 && b.timelineStartUs - a.timelineStartUs > farUs) return true;
+        }
+      }
+      return false;
+    };
     for (const occurrences of sourceOccurrences.values()) {
-      if (occurrences.length < 2) continue;
+      if (occurrences.length < 2 || !perceivedRepeat(occurrences, 15_000_000, true)) continue;
       const first = occurrences[0]!;
       const repeated = occurrences.at(-1)!;
       occurrences.forEach((c) => reportedRepeatIds.add(c.id));
       issues.push(issue('repetition', first.timelineStartUs, clipEndUs(repeated), occurrences.length >= 3 ? 'medium' : 'low', 'mesma cena reutilizada', [`A mesma cena de origem aparece ${occurrences.length} vezes`, `Asset ${first.assetId}, origem ${((first.sourceInUs) / 1e6).toFixed(2)} s`], 'Os clipes mapeiam para o mesmo plano detectado na análise do episódio.', 'Considere substituir uma ocorrência por outro plano ou mantenha-a se a repetição for um recurso rítmico deliberado.', occurrences.map((clip) => clip.id)));
     }
     for (const [fp, occurrences] of fingerprintOccurrences) {
-      if (occurrences.length < 2) continue;
+      if (occurrences.length < 2 || !perceivedRepeat(occurrences, 30_000_000, false)) continue;
       if (occurrences.every((c) => reportedRepeatIds.has(c.id))) continue;
       const first = occurrences[0]!;
       const repeated = occurrences.at(-1)!;

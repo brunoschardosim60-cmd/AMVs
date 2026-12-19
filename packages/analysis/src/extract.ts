@@ -5,6 +5,7 @@ import type { ProbeInfo } from '@amv/project';
 import { analyzeMusic, type MusicAnalysis } from './music.js';
 import { buildEpisodeAnalysis, detectSpeech, voiceFeatures, type EpisodeAnalysis, type FrameStat } from './episode.js';
 import { decodeSubtitleBytes, parseAss, parseSrt, type Cue } from './subtitles.js';
+import { scanBurnedSubtitles } from './hardsubs.js';
 
 export type Report = (fraction: number, detail?: string) => void;
 
@@ -50,7 +51,7 @@ export function parseFrameMetadata(text: string): FrameStat[] {
   const frames: FrameStat[] = [];
   let cur: Partial<FrameStat> | null = null;
   const flush = () => {
-    if (cur && cur.t !== undefined) frames.push({ t: cur.t, scene: cur.scene ?? 0, ydif: cur.ydif ?? 0, yavg: cur.yavg ?? 0 });
+    if (cur && cur.t !== undefined) frames.push({ t: cur.t, scene: cur.scene ?? 0, ydif: cur.ydif ?? 0, yavg: cur.yavg ?? 0, ...(cur.sat === undefined ? {} : { sat: cur.sat }) });
     cur = null;
   };
   for (const raw of text.split('\n')) {
@@ -63,6 +64,7 @@ export function parseFrameMetadata(text: string): FrameStat[] {
       if (l.startsWith('lavfi.scene_score=')) cur.scene = Number(l.slice(18));
       else if (l.startsWith('lavfi.signalstats.YDIF=')) cur.ydif = Number(l.slice(23));
       else if (l.startsWith('lavfi.signalstats.YAVG=')) cur.yavg = Number(l.slice(23));
+      else if (l.startsWith('lavfi.signalstats.SATAVG=')) cur.sat = Number(l.slice(25));
     }
   }
   flush();
@@ -168,8 +170,16 @@ export async function analyzeEpisodeFile(runner: ProcessRunner, originalPath: st
   }
   const speech = detectSpeech(feat, subtitles);
   report(0.3, 'Procurando cortes e ação');
-  const frames = await frameStats(runner, videoPath, durationS, signal, (f) => report(0.3 + 0.68 * f, 'Procurando cortes e ação'), scratch);
+  const frames = await frameStats(runner, videoPath, durationS, signal, (f) => report(0.3 + 0.56 * f, 'Procurando cortes e ação'), scratch);
   const a = buildEpisodeAnalysis(frames, durationS, feat, speech, subtitles, speechAudioStreamIndex);
+  // legenda gravada na imagem: a montagem esconde nos cortes da música e mantém só nas falas
+  report(0.86, 'Procurando legenda gravada na imagem');
+  try {
+    a.burnedSubtitles = await scanBurnedSubtitles(runner, videoPath, durationS, speech, signal, (f) => report(0.86 + 0.13 * f, 'Procurando legenda gravada na imagem'));
+  } catch (e) {
+    if (e instanceof CancelledError) throw e;
+    a.burnedSubtitles = undefined;
+  }
   report(1);
   return a;
 }

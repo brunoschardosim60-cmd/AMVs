@@ -2,8 +2,10 @@ import { describe, expect, it } from 'vitest';
 import type { EpisodeAnalysis, MusicAnalysis } from '@amv/analysis';
 import { applyCommand, automaticDuckingGain, createProject, evaluateKeyframes, type Asset, type Project } from '@amv/project';
 import {
+  bestMusicWindows,
   buildProjectMusicDuckingCommands,
   chooseMusicRange,
+  scoreMusicWindow,
   generateAmv,
   suggestMusicRanges,
   type EpisodeInput,
@@ -234,5 +236,78 @@ describe('seleção inteligente da melhor parte da música e anti-abafamento', (
     out = applyCommand(out, { type: 'batch', commands: gentleCmds }).project;
     const gentleMusic = out.clips.find((c) => c.id === musicClip.id)!;
     expect(gentleMusic.keyframes['audio.gainDb']?.some((k) => k.value >= -7.5 && k.value <= -6)).toBe(true);
+  });
+});
+
+describe('melhor trecho para a duração e a intenção', () => {
+  // intro 0–8 · verso 8–24 · pré 24–32 · DROP 32–48 · verso 48–64 · refrão 64–80 · ponte 80–96 · final 96–104
+  function song(): MusicAnalysis {
+    const durationS = 104;
+    const sections = [
+      { startS: 0, endS: 8, label: 'intro', energy: 0.2 },
+      { startS: 8, endS: 24, label: 'verso', energy: 0.4 },
+      { startS: 24, endS: 32, label: 'pré-refrão', energy: 0.55 },
+      { startS: 32, endS: 48, label: 'drop', energy: 0.95 },
+      { startS: 48, endS: 64, label: 'verso', energy: 0.45 },
+      { startS: 64, endS: 80, label: 'refrão', energy: 0.7 },
+      { startS: 80, endS: 96, label: 'ponte', energy: 0.35 },
+      { startS: 96, endS: 104, label: 'final', energy: 0.25 },
+    ];
+    const energyAt = (t: number) => sections.find((s) => t >= s.startS && t < s.endS)?.energy ?? 0;
+    const beats = Array.from({ length: durationS * 2 }, (_, i) => i * 0.5);
+    return {
+      version: 'm8', durationS, bpm: 120, bpmConfidence: 0.9, beats, downbeats: beats.filter((_, i) => i % 4 === 0),
+      energy: Array.from({ length: durationS * 4 }, (_, i) => energyAt(i * 0.25)), energyStepS: 0.25,
+      sections: sections as MusicAnalysis['sections'], drops: [32], intensity: 70, loudnessDb: -12,
+    };
+  }
+  const phrasePoints = [0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104];
+  const onPhrase = (t: number) => phrasePoints.some((p) => Math.abs(p - t) < 0.2);
+
+  it('luta explode cedo; superação sobe e explode depois da metade', () => {
+    const m = song();
+    const fight = bestMusicWindows(m, 30, { style: 'hype' }, 1)[0]!;
+    const rise = bestMusicWindows(m, 30, { style: 'superacao' }, 1)[0]!;
+    const pos = (w: { startS: number; endS: number }) => (32 - w.startS) / (w.endS - w.startS);
+    expect(pos(fight)).toBeGreaterThan(0.1);
+    expect(pos(fight)).toBeLessThan(0.42);
+    expect(pos(rise)).toBeGreaterThan(0.42);
+    expect(pos(rise)).toBeLessThan(0.7);
+    expect(rise.reasons.join(' ')).toMatch(/depois da metade/);
+  });
+
+  it('começa e termina em frase da música (a duração varia no máximo 12%)', () => {
+    const m = song();
+    for (const D of [30, 45, 60]) {
+      for (const style of ['hype', 'superacao', 'emocional']) {
+        const w = bestMusicWindows(m, D, { style }, 1)[0]!;
+        expect(onPhrase(w.startS)).toBe(true);
+        expect(onPhrase(w.endS)).toBe(true);
+        expect(Math.abs(w.endS - w.startS - D) / D).toBeLessThanOrEqual(0.12 + 1e-6);
+      }
+    }
+  });
+
+  it('não corta verso da letra no meio e prefere o trecho com o refrão', () => {
+    const m = song();
+    const lyrics = [
+      { startS: 26, endS: 33.5, text: 'Eu vou quebrar essas correntes' },
+      { startS: 36, endS: 41, text: 'Ninguém vai me parar' },
+      { startS: 44, endS: 49.5, text: 'Até o fim da última luz' },
+      { startS: 66, endS: 71, text: 'Ninguém vai me parar' },
+    ];
+    const w = bestMusicWindows(m, 30, { style: 'hype', lyrics }, 1)[0]!;
+    for (const cue of lyrics) {
+      expect(w.startS > cue.startS + 0.25 && w.startS < cue.endS - 0.25).toBe(false);
+      expect(w.endS > cue.startS + 0.25 && w.endS < cue.endS - 0.25).toBe(false);
+    }
+    expect(w.startS).toBeLessThanOrEqual(36);
+    expect(w.endS).toBeGreaterThanOrEqual(41);
+  });
+
+  it('a geração usa esse trecho quando o usuário não escolhe', () => {
+    const m = song();
+    const w = bestMusicWindows(m, 30, { style: 'superacao' }, 1)[0]!;
+    expect(scoreMusicWindow(m, w.startS, w.endS, { style: 'superacao' }).score).toBeGreaterThan(scoreMusicWindow(m, 0, 30, { style: 'superacao' }).score);
   });
 });

@@ -17,6 +17,15 @@
 5. **Streaming externo apenas como referência:**
    Faixas pesquisadas em catálogos externos não têm áudio extraído nem baixado pelo app; para editar e exportar na timeline, o usuário importa arquivos de áudio próprios.
 
+6. **Letra longe do rosto depende do recorte neural (0.11.0):**
+   O afastamento da letra/fala de impacto usa o recorte IS-Net Anime do analisador. Sem o analisador, vale só a heurística da geração (tipo de cena), que erra em parte dos closes. Em close em que o rosto ocupa a tela inteira, o texto vai para o terço de baixo e pode cobrir a boca.
+
+7. **Arco da história escolhe o "fundo do poço" por intensidade (0.11.0):**
+   Sem análise visual semântica (VLM), o ponto de virada é a queda de intensidade com planos de reação/tensão mais próxima do que o material permite; nem sempre é literalmente o personagem caído.
+
+8. **Letra da música e tradução das falas precisam de reconhecimento de voz e tradutor:**
+   Sem Whisper (analisador com módulo de fala) e sem acesso ao tradutor, o AMV sai sem letra e com as falas no idioma da legenda do episódio. Colar a letra ou um .LRC resolve a letra.
+
 ---
 
 ## Histórico de validações

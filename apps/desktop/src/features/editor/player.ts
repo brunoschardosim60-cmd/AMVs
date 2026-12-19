@@ -1015,7 +1015,7 @@ export class Player {
     if (c.effects.length > 0) {
       const grade = aggregateColorGrade(c.effects);
       if (!isColorGradeNeutral(grade)) {
-        const isSimple = grade.temperature === 0 && grade.tint === 0 && grade.shadows === 0 && grade.midtones === 0 && grade.highlights === 0;
+        const isSimple = grade.temperature === 0 && grade.tint === 0 && grade.shadows === 0 && grade.midtones === 0 && grade.highlights === 0 && grade.mono === 0;
         if (isSimple) {
           if (grade.brightness || grade.exposure) filters.push(`brightness(${Math.max(0, 1 + grade.brightness + grade.exposure)})`);
           if (grade.contrast !== 1) filters.push(`contrast(${Math.max(0, grade.contrast)})`);

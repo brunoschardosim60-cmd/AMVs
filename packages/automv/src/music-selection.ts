@@ -115,6 +115,20 @@ export function pickBestMusicAnchorS(
 }
 
 /** Escolhe o trecho da música: o melhor drop/refrão cai em ~40% do vídeo, começando num compasso. */
+/**
+ * A música inteira, sem o silêncio do começo e do fim: para o AMV que acompanha a faixa do
+ * primeiro ao último som (intro, versos, refrões, ponte e final).
+ */
+export function fullSongSpan(m: MusicAnalysis): { startS: number; durationS: number } {
+  const step = m.energyStepS || 0.25;
+  const first = m.energy.findIndex((e) => e > 0.05);
+  let last = m.energy.length - 1;
+  while (last > 0 && (m.energy[last] ?? 0) <= 0.04) last--;
+  const startS = first > 0 ? Math.max(0, first * step - 0.2) : 0;
+  const endS = Math.min(m.durationS, (last + 1) * step + 0.5);
+  return { startS: Math.round(startS * 100) / 100, durationS: Math.max(5, Math.round((endS - startS) * 100) / 100) };
+}
+
 export function chooseMusicRange(m: MusicAnalysis, durationS: number, startS: number | null): [number, number] {
   const D = Math.min(durationS, m.durationS);
   let s0 = startS ?? 0;
@@ -390,4 +404,192 @@ export function buildProjectMusicDuckingCommands(
       keyframes: nextKf,
     },
   }];
+}
+
+// ---------------------------------------------------------------- melhor trecho para a intenção
+
+/** O que o AMV quer da música: estilo (luta, superação, emoção…), cenas e letra. */
+export interface MusicWindowIntent {
+  style?: string;
+  fit?: MusicFootageFit | null;
+  lyrics?: { startS: number; endS: number; text: string }[];
+  /** Deixa a duração variar até ±12% para começar e terminar em frase da música (padrão: sim). */
+  flexible?: boolean;
+}
+
+/** Onde o pico deve cair no vídeo: luta explode cedo; superação sobe e explode depois da metade. */
+const CLIMAX_TARGET: Record<string, number> = {
+  hype: 0.3,
+  rapido: 0.28,
+  superacao: 0.55,
+  emocional: 0.6,
+  discurso: 0.6,
+  letra: 0.42,
+};
+
+function phrasePoints(m: MusicAnalysis): number[] {
+  const points = new Set<number>();
+  for (const sec of m.sections) {
+    points.add(Math.round(sec.startS * 100) / 100);
+    points.add(Math.round(sec.endS * 100) / 100);
+  }
+  const downbeats = m.downbeats ?? [];
+  // frase de 4 compassos contada a partir do início de cada seção
+  for (const sec of m.sections) {
+    const inside = downbeats.filter((d) => d >= sec.startS - 0.2 && d < sec.endS - 0.2);
+    inside.forEach((d, i) => { if (i % 4 === 0) points.add(Math.round(d * 100) / 100); });
+  }
+  return [...points].sort((a, b) => a - b);
+}
+
+const climaxCache = new WeakMap<MusicAnalysis, Map<number, number>>();
+/** A força do maior pico (drop ou refrão) da música inteira. */
+function songClimaxStrength(m: MusicAnalysis, D: number): number {
+  let byD = climaxCache.get(m);
+  if (!byD) climaxCache.set(m, (byD = new Map()));
+  const key = Math.round(D);
+  const cached = byD.get(key);
+  if (cached !== undefined) return cached;
+  const points = [...m.drops, ...m.sections.filter((sec) => isChorusLabel(sec.label)).map((sec) => sec.startS)];
+  const best = points.reduce((acc, t) => Math.max(acc, scoreClimaxMoment(m, t, D)), 0);
+  byD.set(key, best);
+  return best;
+}
+
+const normLine = (text: string) => text.toLowerCase().replace(/[^\p{L}\p{N} ]+/gu, '').replace(/\s+/g, ' ').trim();
+
+/** Pontua um trecho [s0, s1] da música para a intenção do AMV. */
+export function scoreMusicWindow(m: MusicAnalysis, s0: number, s1: number, intent: MusicWindowIntent = {}, phrases = phrasePoints(m)): RangeSuggestion & { climaxAtS: number | null } {
+  const D = Math.max(1, s1 - s0);
+  const style = intent.style ?? '';
+  const reasons: string[] = [];
+  const near = (t: number, list: number[], tol: number) => list.some((p) => Math.abs(p - t) <= tol);
+  const sectionStarts = m.sections.map((sec) => sec.startS);
+  const sectionEnds = m.sections.map((sec) => sec.endS);
+
+  // 1. o pico (drop/refrão) no lugar certo para o estilo
+  const climaxCandidates = [
+    ...m.drops.filter((d) => d > s0 + 1 && d < s1 - 1),
+    ...m.sections.filter((sec) => isChorusLabel(sec.label) && sec.startS > s0 + 1 && sec.startS < s1 - 1).map((sec) => sec.startS),
+  ];
+  let climaxAtS: number | null = null;
+  let climaxStrength = -1;
+  for (const c of climaxCandidates) {
+    const strength = scoreClimaxMoment(m, c, D);
+    if (strength > climaxStrength) [climaxStrength, climaxAtS] = [strength, c];
+  }
+  const target = CLIMAX_TARGET[style] ?? 0.4;
+  let posScore = 0;
+  if (climaxAtS !== null) {
+    const p = (climaxAtS - s0) / D;
+    // um refrão fraco não vale o drop principal da música: pesa pela força relativa ao maior pico
+    const rel = Math.max(0, Math.min(1, climaxStrength / Math.max(0.05, songClimaxStrength(m, D))));
+    posScore = Math.max(0, 1 - Math.abs(p - target) / 0.35) * rel * rel;
+    if (posScore >= 0.55) reasons.push(`${m.drops.includes(climaxAtS) ? 'drop' : 'refrão'} aos ${Math.round(p * 100)}% do vídeo${style === 'hype' || style === 'rapido' ? ' (luta explode cedo)' : style === 'superacao' ? ' (sobe e explode depois da metade)' : ''}`);
+  }
+
+  // 2. o desenho de energia que o estilo pede
+  const mean = averageMusicEnergy(m, s0, s1);
+  const first = averageMusicEnergy(m, s0, s0 + D * 0.4);
+  const second = averageMusicEnergy(m, s0 + D * 0.4, s1);
+  let profile: number;
+  if (style === 'hype' || style === 'rapido') {
+    profile = mean;
+    if (mean >= 0.6) reasons.push('energia alta do começo ao fim, boa para luta');
+  } else if (style === 'superacao') {
+    profile = Math.max(0, Math.min(1, second - first + 0.45)) * 0.6 + second * 0.4;
+    if (second - first >= 0.12) reasons.push('começa contido e cresce até a explosão');
+  } else if (style === 'emocional' || style === 'discurso') {
+    profile = Math.max(0, 1 - Math.abs(mean - 0.48) * 1.8);
+  } else {
+    profile = mean * 0.5 + Math.max(0, Math.min(1, second - first + 0.3)) * 0.5;
+  }
+
+  // 3. começa e termina em frase (nada de cortar a música no meio)
+  const startAlign = near(s0, sectionStarts, 0.4) ? 1 : near(s0, phrases, 0.15) ? 0.6 : near(s0, m.downbeats ?? [], 0.08) ? 0.3 : 0;
+  const songEnd = fullSongSpan(m);
+  const endsAtSongEnd = s1 >= songEnd.startS + songEnd.durationS - 0.8;
+  const endAlign = endsAtSongEnd || near(s1, sectionEnds, 0.6) ? 1 : near(s1, phrases, 0.15) ? 0.7 : near(s1, m.downbeats ?? [], 0.08) ? 0.35 : 0;
+  if (startAlign >= 0.6) reasons.push('começa no início de uma frase da música');
+  if (endAlign >= 0.7) reasons.push('termina no fim de uma frase, sem cortar a música no meio');
+  let penalty = 0;
+  // cortar logo depois de começar uma parte nova, ou bem na subida para uma explosão
+  if (!endsAtSongEnd && sectionStarts.some((t) => t > s1 - 1.6 && t < s1 - 0.1)) penalty += 0.25;
+  if (!endsAtSongEnd && averageMusicEnergy(m, s1, s1 + 2) > averageMusicEnergy(m, s1 - 2, s1) + 0.15) penalty += 0.3;
+
+  // 4. letra: não corta verso no meio e, se der, pega o refrão
+  let lyricBonus = 0;
+  const lyrics = intent.lyrics ?? [];
+  if (lyrics.length) {
+    const cutsLine = (t: number) => lyrics.some((cue) => t > cue.startS + 0.25 && t < cue.endS - 0.25);
+    if (cutsLine(s0)) penalty += 0.2;
+    if (cutsLine(s1)) penalty += 0.2;
+    if (!cutsLine(s0) && !cutsLine(s1)) reasons.push('não corta nenhum verso da letra no meio');
+    const counts = new Map<string, number>();
+    for (const cue of lyrics) {
+      const key = normLine(cue.text);
+      if (key.length >= 6) counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    const hook = [...counts.entries()].filter(([, n]) => n >= 2).sort((a, b) => b[1] - a[1])[0]?.[0];
+    if (hook && lyrics.some((cue) => normLine(cue.text) === hook && cue.startS >= s0 && cue.endS <= s1)) {
+      lyricBonus = 0.12;
+      reasons.push('inclui o refrão da letra');
+    }
+  }
+
+  // 5. combina com a força das cenas disponíveis
+  let fitScore = 0.5;
+  const fit = intent.fit;
+  if (fit && fit.intensities.length) {
+    const N = 12;
+    const footage = [...fit.intensities].sort((a, b) => a - b);
+    const qAt = (k: number) => footage[Math.min(footage.length - 1, Math.floor(((k + 0.5) / N) * footage.length))]!;
+    const wanted = Array.from({ length: N }, (_, k) => fit.lowI + (fit.highI - fit.lowI) * sampleEnergy(m, s0 + ((k + 0.5) / N) * D)).sort((a, b) => a - b);
+    const dist = wanted.reduce((acc, w, k) => acc + Math.abs(w - qAt(k)), 0) / N;
+    fitScore = 1 - Math.min(1, dist / 0.5);
+  }
+
+  const score = 0.3 * posScore + 0.22 * profile + 0.13 * startAlign + 0.2 * endAlign + 0.15 * fitScore + lyricBonus - penalty;
+  return { startS: s0, endS: s1, score: Math.round(score * 1000) / 1000, reasons, climaxAtS };
+}
+
+/**
+ * Os melhores trechos da música para a duração pedida (30 s, 45 s, 1 min…) e para a intenção:
+ * luta quer energia e drop cedo; superação, subida e explosão depois da metade; emoção, refrão
+ * sem estourar. Começa e termina em frase (a duração varia até ±12% para isso), não corta verso
+ * da letra no meio e combina com a força das cenas.
+ */
+export function bestMusicWindows(m: MusicAnalysis, durationS: number, intent: MusicWindowIntent = {}, limit = 3): RangeSuggestion[] {
+  const span = fullSongSpan(m);
+  const songStart = span.startS;
+  const songEnd = span.startS + span.durationS;
+  const D = Math.min(durationS, songEnd - songStart);
+  if (D >= songEnd - songStart - 0.5) return [{ startS: songStart, endS: songEnd, score: 1, reasons: ['música inteira'] }];
+  const flexible = intent.flexible !== false;
+  const phrases = phrasePoints(m);
+  let starts = (m.downbeats ?? []).filter((d) => d >= songStart - 0.05 && d + D * (flexible ? 0.88 : 1) <= songEnd + 0.01);
+  if (starts.length < 3) starts = Array.from({ length: Math.max(1, Math.floor((songEnd - songStart - D) / 2) + 1) }, (_, i) => songStart + i * 2);
+  const scored: RangeSuggestion[] = [];
+  for (const s0 of starts) {
+    const ends = new Set<number>([Math.min(songEnd, s0 + D)]);
+    if (flexible) {
+      for (const p of phrases) if (p >= s0 + D * 0.9 && p <= s0 + D * 1.12 && p <= songEnd + 0.01) ends.add(p);
+      if (songEnd >= s0 + D * 0.9 && songEnd <= s0 + D * 1.12) ends.add(songEnd);
+    }
+    let best: RangeSuggestion | null = null;
+    for (const s1 of ends) {
+      const r = scoreMusicWindow(m, s0, s1, intent, phrases);
+      // sem motivo forte, prefere a duração pedida
+      const adjusted = r.score - Math.abs(s1 - s0 - D) / D * 0.15;
+      if (!best || adjusted > best.score) best = { ...r, score: Math.round(adjusted * 1000) / 1000 };
+    }
+    if (best) scored.push(best);
+  }
+  scored.sort((a, b) => b.score - a.score || a.startS - b.startS);
+  const picked: RangeSuggestion[] = [];
+  for (const c of scored) {
+    if (picked.every((p) => Math.abs(p.startS - c.startS) >= D * 0.5)) picked.push(c);
+    if (picked.length >= limit) break;
+  }
+  return picked;
 }

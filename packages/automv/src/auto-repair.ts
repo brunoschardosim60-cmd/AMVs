@@ -1,5 +1,5 @@
 import { clipEndUs, newId, sourceTimeAt, type Clip, type Command, type EffectInstance, type Project } from '@amv/project';
-import type { EpisodeInput } from './generate.js';
+import { likelyCreditsSpans, type EpisodeInput } from './generate.js';
 import type { QualityReport } from './quality.js';
 
 const SECOND = 1_000_000;
@@ -88,7 +88,7 @@ export function autoRepairAssembly(
       nextEffects = [
         ...currClip.effects,
         {
-          id: newId('fx'),
+          id: `look-auto-${newId('fx')}`,
           effect: 'color',
           enabled: true,
           params: {
@@ -190,16 +190,31 @@ export function autoRepairAssembly(
       const ep = episodeById.get(clip.assetId);
       if (!ep) continue;
       const neededS = (clip.durationUs * (clip.speed || 1)) / SECOND;
+      const credits = likelyCreditsSpans(ep.analysis);
+      // O substituto vem do mesmo ponto da história (entre o plano anterior e o seguinte do mesmo
+      // episódio). Antes era o plano mais intenso do episódio inteiro: numa música longa, ~90 trocas
+      // espalhavam cenas do fim e do começo no meio do AMV e a narrativa virava colagem.
+      const sameTrack = project.clips
+        .filter((c) => c.trackId === clip.trackId && c.assetId === clip.assetId && !removedIds.has(c.id))
+        .sort((a, b) => a.timelineStartUs - b.timelineStartUs);
+      const at = sameTrack.findIndex((c) => c.id === clip.id);
+      const prevSrcS = at > 0 ? sameTrack[at - 1]!.sourceInUs / SECOND : Number.NEGATIVE_INFINITY;
+      const nextSrcS = at >= 0 && at + 1 < sameTrack.length ? sameTrack[at + 1]!.sourceInUs / SECOND : Number.POSITIVE_INFINITY;
+      const originS = clip.sourceInUs / SECOND;
+      const inStory = (startS: number) => prevSrcS <= nextSrcS && startS >= prevSrcS - 8 && startS <= nextSrcS + 8;
+      const storyKey = (s: { startS: number; intensity: number }) =>
+        (inStory(s.startS) ? 0 : 1000) + Math.floor(Math.abs(s.startS - originS) / 20) * 10 - s.intensity;
       const altShot = ep.analysis.shots
         .filter((s) => {
           if (s.endS - s.startS < neededS + 0.02 || s.tags.includes('escura') || overlapsUsed(clip.assetId!, s.startS, s.startS + neededS)) return false;
+          if (credits.some((span) => s.startS < span.endS && s.endS > span.startS)) return false;
           const local = ep.vision?.shots[`t${Math.round(s.startS * 100)}`]?.local;
           if ((local?.deadFrameScore ?? 0) >= 0.65) return false;
           if ((local?.textClutterScore ?? 0) >= 0.65) return false;
           if (local?.fingerprint && usedFingerprints.has(local.fingerprint)) return false;
           return true;
         })
-        .sort((a, b) => b.intensity - a.intensity)[0];
+        .sort((a, b) => storyKey(a) - storyKey(b))[0];
       if (!altShot) continue;
       const newSourceInUs = Math.round(altShot.startS * SECOND);
       const newSourceOutUs = newSourceInUs + Math.round(neededS * SECOND);

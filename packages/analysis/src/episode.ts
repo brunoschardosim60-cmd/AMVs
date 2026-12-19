@@ -6,7 +6,7 @@
 import { forEachSpectrum, mean, movingAverage, percentile, rmsFrames, toDb } from './dsp.js';
 import { impactScore, type Cue } from './subtitles.js';
 
-export const EPISODE_ANALYSIS_VERSION = 'e4';
+export const EPISODE_ANALYSIS_VERSION = 'e5';
 
 export interface FrameStat {
   t: number;
@@ -16,6 +16,8 @@ export interface FrameStat {
   ydif: number;
   /** Luma média (0..255) — clarões e cenas escuras. */
   yavg: number;
+  /** Saturação média do quadro (SATAVG do signalstats, 0..~180). Ausente em análises antigas. */
+  sat?: number;
 }
 
 export type ShotTag = 'ação' | 'impacto' | 'fala' | 'grito' | 'calma' | 'clarão' | 'escura';
@@ -37,6 +39,21 @@ export interface Shot {
    * encaixa esse instante na batida. Heurístico: maior diferença entre quadros.
    */
   peakS: number;
+  /**
+   * Saturação média 0..1 (≈ 0,15 já é cena bem colorida; < 0,06 é quase cinza). Ausente em
+   * análises antigas. A revisão de cor usa para não deixar a montagem "lavada"/preto e branco.
+   */
+  saturation?: number;
+}
+
+/** Legenda gravada na imagem (hardsub): onde aparece e em que faixa da tela. */
+export interface BurnedSubtitles {
+  /** Topo da faixa onde o texto aparece (0..1 da altura); abaixo disso é legenda. */
+  bandTop: number;
+  /** Trechos do episódio com legenda visível. */
+  intervals: { startS: number; endS: number }[];
+  /** Fração das falas com legenda visível (0..1). */
+  coverage: number;
 }
 
 /**
@@ -83,6 +100,10 @@ export interface EpisodeAnalysis {
   /** Intensidade 0..1 a cada `curveStepS` (para gráficos). */
   intensityCurve: number[];
   curveStepS: number;
+  /** Legenda gravada na imagem, quando o episódio tem (null = verificado e não tem). */
+  burnedSubtitles?: BurnedSubtitles | null;
+  /** Trechos de quadro (quase) preto: piscadas e fades do episódio que viram "tela preta" no AMV. */
+  darkSpans?: { startS: number; endS: number }[];
 }
 
 /** Cortes: picos de `scene` acima do limiar, com intervalo mínimo. */
@@ -236,6 +257,8 @@ export function buildEpisodeAnalysis(frames: FrameStat[], durationS: number, aud
     const motion = Math.min(1, motionRaw / ydifHi);
     const loud = dbs.length ? Math.max(0, Math.min(1, (percentile(dbs, 90) - dbLo) / (dbHi - dbLo))) : 0;
     const brightness = mean(fs.map((f) => f.yavg)) / 255;
+    const satFrames = fs.filter((f) => typeof f.sat === 'number' && Number.isFinite(f.sat));
+    const saturation = satFrames.length ? Math.max(0, Math.min(1, mean(satFrames.map((f) => f.sat!)) / 128)) : undefined;
     const flash = fs.some((f, i) => i > 0 && f.yavg - fs[i - 1]!.yavg > 40);
     const inShot = speech.filter((s) => s.startS < b && s.endS > a);
     const tags: ShotTag[] = [];
@@ -254,12 +277,31 @@ export function buildEpisodeAnalysis(frames: FrameStat[], durationS: number, aud
       let bestY = -1;
       for (let q = 1; q < fs.length; q++) if (fs[q]!.ydif > bestY) [bestY, peakS] = [fs[q]!.ydif, fs[q]!.t];
     }
-    shots.push({ startS: a, endS: b, motion: r2(motion), loud: r2(loud), intensity: r2(intensity), brightness: r2(brightness), tags, line, peakS: Math.round(peakS * 1000) / 1000 });
+    shots.push({ startS: a, endS: b, motion: r2(motion), loud: r2(loud), intensity: r2(intensity), brightness: r2(brightness), tags, line, peakS: Math.round(peakS * 1000) / 1000, ...(saturation === undefined ? {} : { saturation: Math.round(saturation * 1000) / 1000 }) });
   }
   const step = 1;
   const curve: number[] = [];
   for (let t = 0; t < durationS; t += step) curve.push(shots.find((s) => t >= s.startS && t < s.endS)?.intensity ?? 0);
-  return { version: EPISODE_ANALYSIS_VERSION, durationS, shots, sequences: buildSequences(shots), speech, speechAudioStreamIndex, subtitles, intensityCurve: Array.from(movingAverage(curve, 2), r2), curveStepS: step };
+  return { version: EPISODE_ANALYSIS_VERSION, durationS, shots, sequences: buildSequences(shots), speech, speechAudioStreamIndex, subtitles, intensityCurve: Array.from(movingAverage(curve, 2), r2), curveStepS: step, darkSpans: findDarkSpans(frames) };
+}
+
+/**
+ * Quadros quase pretos (luma média < 28 em faixa de TV, onde preto = 16 — o mesmo que o validador
+ * da exportação chama de "tela preta") por 3+ quadros seguidos (≥ 0,1 s, o mínimo do validador). Piscadas de impacto de 1–2
+ * quadros fazem parte da animação e ficam.
+ */
+export function findDarkSpans(frames: FrameStat[], threshold = 28): { startS: number; endS: number }[] {
+  const spans: { startS: number; endS: number; n: number }[] = [];
+  const frameS = frames.length >= 2 ? Math.max(0.01, (frames.at(-1)!.t - frames[0]!.t) / (frames.length - 1)) : 1 / 24;
+  for (const f of frames) {
+    if (f.yavg >= threshold) continue;
+    const last = spans.at(-1);
+    if (last && f.t - last.endS <= frameS * 2.1) {
+      last.endS = f.t + frameS;
+      last.n++;
+    } else spans.push({ startS: f.t, endS: f.t + frameS, n: 1 });
+  }
+  return spans.filter((span) => span.n >= 3).map((span) => ({ startS: Math.round(span.startS * 1000) / 1000, endS: Math.round(span.endS * 1000) / 1000 }));
 }
 
 const r2 = (v: number) => Math.round(v * 100) / 100;

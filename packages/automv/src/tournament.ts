@@ -7,6 +7,7 @@ import {
   type PostGenerationEditorialAudit,
 } from './creative-intelligence.js';
 import { generateAmv, resolveAutonomousOptions, type EpisodeInput, type GenerateOptions, type GenerateResult, type MusicInput } from './generate.js';
+import { polishGeneratedAssembly } from './final-polish.js';
 
 const SECOND = 1_000_000;
 
@@ -203,6 +204,18 @@ function buildUnifiedHighlights(
   return highlights;
 }
 
+function mergeFinalReview(first: GenerateResult['finalReview'], second: NonNullable<GenerateResult['finalReview']>): NonNullable<GenerateResult['finalReview']> {
+  if (!first) return second;
+  // os ajustes da primeira passada valem; o estado final (ok/aviso) vem da segunda
+  const checks = second.checks.map((check) => {
+    const earlier = first.checks.find((item) => item.id === check.id);
+    return earlier && earlier.status === 'fixed' && check.status === 'ok' ? earlier : check;
+  });
+  for (const earlier of first.checks) if (!checks.some((check) => check.id === earlier.id)) checks.push(earlier);
+  const passed = checks.filter((check) => check.status !== 'warn').length;
+  return { checks, score: checks.length ? Math.round((passed / checks.length) * 100) : 100, fixes: first.fixes + second.fixes };
+}
+
 /**
  * Gera múltiplas variações candidatas determinísticas, executa revisão + auto-reparo
  * em cada uma e elege objetivamente o melhor AMV gerado.
@@ -339,9 +352,21 @@ export function generateBestAmv(input: {
       episodes,
       music,
     });
+    // a revisão/auto-reparo pode trocar planos: a revisão final roda de novo sobre o resultado
+    const finalPass = polishGeneratedAssembly({
+      project,
+      commands: review.commands,
+      music: music.analysis,
+      episodes: episodes.filter((ep) => !(effectiveOpts.exclude ?? []).includes(ep.assetId)),
+      opts: effectiveOpts,
+      musicRange: generated.summary.musicRange,
+      dropS: generated.summary.drop,
+    });
+    review.commands = finalPass.commands;
     const finalGenerated: GenerateResult = {
       ...generated,
-      commands: review.commands,
+      commands: finalPass.commands,
+      finalReview: mergeFinalReview(generated.finalReview, finalPass.report),
     };
     const generatedIds = new Set(
       review.commands.flatMap((cmd) => (cmd.type === 'clip.add' ? [cmd.clip.id] : [])),
@@ -373,7 +398,12 @@ export function generateBestAmv(input: {
       hasLyrics: Boolean(!effectiveOpts.isInstrumental && effectiveOpts.lyrics?.length),
       sfxRequested: Boolean(effectiveOpts.useSfx !== false && effectiveOpts.sfxMode !== 'off' && effectiveOpts.sfxAssets),
     });
-    const blendedTotal = Math.round((baseScore.total * 0.75 + editorialAudit.qualityReview.overallScore * 0.25) * 10) / 10;
+    // a revisão final do diretor também vota: o mesmo trecho do episódio aparecendo de novo
+    // (comum quando há mais cortes do que cenas, numa música longa) pesa contra o candidato
+    const repeatedSpans = finalPass.report.checks.find((check) => check.id === 'repetition')?.count ?? 0;
+    const finalWarnings = finalPass.report.checks.filter((check) => check.status === 'warn' && check.id !== 'repetition').length;
+    const finalPenalty = Math.min(15, repeatedSpans * 0.4) + finalWarnings * 1.5;
+    const blendedTotal = Math.round((baseScore.total * 0.75 + editorialAudit.qualityReview.overallScore * 0.25 - finalPenalty) * 10) / 10;
     const score: AssemblyScoreBreakdown = {
       ...baseScore,
       total: Math.min(100, Math.max(0, blendedTotal)),

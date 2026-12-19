@@ -22,7 +22,8 @@ export function NewProjectDialog() {
   const createProject = useApp((s) => s.createProject);
   const [name, setName] = useState('');
   const [format, setFormat] = useState('1080p');
-  const [fps, setFps] = useState('30');
+  // anime é 23,976: a montagem automática também alinha ao episódio importado
+  const [fps, setFps] = useState('23,976');
   const [busy, setBusy] = useState(false);
 
   const preset = FORMAT_PRESETS.find((f) => f.id === format)!;

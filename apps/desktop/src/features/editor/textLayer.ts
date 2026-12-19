@@ -602,7 +602,10 @@ export function drawTextLayer(ctx: CanvasRenderingContext2D | OffscreenCanvasRen
       const defaultWordScale = active && animation === 'highlight' ? t.highlightScale ?? 1.12 : active && animation === 'pop' ? 1 + 0.12 * backOut(wordProgress) : 1;
       const heroBoost = isHero ? (t.heroScale ?? 1.24) : 1;
       const wordScale = (word?.scale ?? defaultWordScale) * heroBoost;
-      const wordX = x + (word?.offsetX ?? 0) * k;
+      // palavra ampliada (destaque/pop) cresce a partir do próprio centro: crescer só para a
+      // direita encostava na palavra seguinte ("WHAT THEHELL")
+      const growth = !isHero && wordScale > 1 ? (measured(ctx, part.word, spacing) * (wordScale - 1)) / 2 : 0;
+      const wordX = x - growth + (word?.offsetX ?? 0) * k;
       const wordY = y + (word?.offsetY ?? 0) * k;
       const wordSize = size * wordScale;
       const wordFont = isHero && t.heroFont ? t.heroFont : t.font;

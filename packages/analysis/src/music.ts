@@ -3,9 +3,9 @@
  * batidas por programação dinâmica (Ellis 2007) → compassos (4/4) → energia →
  * seções e drop. Tudo determinístico, sem modelo de IA.
  */
-import { mean, movingAverage, normalize, percentile, rmsFrames, stft, toDb } from './dsp.js';
+import { forEachSpectrum, mean, movingAverage, normalize, percentile, rmsFrames, stft, toDb } from './dsp.js';
 
-export const MUSIC_ANALYSIS_VERSION = 'm7';
+export const MUSIC_ANALYSIS_VERSION = 'm8';
 
 export type SectionLabel = 'intro' | 'verso' | 'pré-refrão' | 'refrão' | 'drop' | 'ponte' | 'final';
 export type MusicEventType = 'onset' | 'impact' | 'growth' | 'pause' | 'drop' | 'section-change' | 'rhythm-change';
@@ -564,6 +564,85 @@ export function refineDropTime(
   return best;
 }
 
+/**
+ * Fronteiras de estrutura pela textura do som (não só pelo volume): timbre (12 faixas de
+ * frequência) + harmonia (croma de 12 notas) médios por compasso, comparados por similaridade.
+ * Música moderna muito comprimida tem energia quase constante — só pelo volume, verso e refrão
+ * viravam um bloco único de 2 minutos. Aqui o verso→refrão aparece mesmo com o volume igual.
+ */
+export function structuralBoundaries(samples: Float32Array, sampleRate: number, downbeats: number[]): number[] {
+  if (downbeats.length < 12) return [];
+  const size = 2048;
+  const hop = 1024;
+  const binHz = sampleRate / size;
+  const bandEdges = Array.from({ length: 13 }, (_, i) => 60 * Math.pow(8000 / 60, i / 12));
+  const bars = downbeats.length - 1;
+  const dims = 24;
+  const sums = Array.from({ length: bars }, () => new Float64Array(dims));
+  const counts = new Uint32Array(bars);
+  let bar = 0;
+  forEachSpectrum(samples, size, hop, (m, f) => {
+    const t = (f * hop + size / 2) / sampleRate;
+    while (bar < bars && t >= downbeats[bar + 1]!) bar++;
+    if (bar >= bars || t < downbeats[0]!) return;
+    const v = sums[bar]!;
+    for (let i = 1; i < m.length; i++) {
+      const hz = i * binHz;
+      if (hz < 60 || hz > 8000) continue;
+      const e = m[i]! * m[i]!;
+      let band = 0;
+      while (band < 11 && hz >= bandEdges[band + 1]!) band++;
+      v[band] = v[band]! + e;
+      if (hz >= 100 && hz <= 4000) {
+        const pitch = ((Math.round(12 * Math.log2(hz / 440)) % 12) + 12) % 12;
+        v[12 + pitch] = v[12 + pitch]! + e;
+      }
+    }
+    counts[bar] = counts[bar]! + 1;
+  });
+  const feats = sums.map((v, i) => {
+    const n = Math.max(1, counts[i]!);
+    const timbre = Array.from(v.subarray(0, 12), (x) => Math.log10(1e-9 + x / n));
+    const chromaRaw = Array.from(v.subarray(12), (x) => x / n);
+    const chromaSum = chromaRaw.reduce((a, b) => a + b, 0) || 1;
+    return [...timbre, ...chromaRaw.map((x) => (x / chromaSum) * 12)];
+  });
+  // padroniza cada dimensão (z-score) para timbre e croma pesarem parecido
+  for (let d = 0; d < dims; d++) {
+    const col = feats.map((f) => f[d]!);
+    const mu = mean(col);
+    const sd = Math.sqrt(mean(col.map((x) => (x - mu) ** 2))) || 1;
+    for (const f of feats) f[d] = (f[d]! - mu) / sd;
+  }
+  const norm = feats.map((f) => Math.sqrt(f.reduce((a, x) => a + x * x, 0)) || 1);
+  const sim = (a: number, b: number) => feats[a]!.reduce((acc, x, d) => acc + x * feats[b]![d]!, 0) / (norm[a]! * norm[b]!);
+  const L = 4;
+  const novelty = new Array<number>(bars + 1).fill(0);
+  for (let b = L; b <= bars - L; b++) {
+    let within = 0;
+    let across = 0;
+    let nw = 0;
+    let na = 0;
+    for (let i = b - L; i < b + L; i++) {
+      for (let j = i + 1; j < b + L; j++) {
+        const sameSide = (i < b) === (j < b);
+        if (sameSide) { within += sim(i, j); nw++; } else { across += sim(i, j); na++; }
+      }
+    }
+    novelty[b] = (nw ? within / nw : 0) - (na ? across / na : 0);
+  }
+  const positive = novelty.filter((v) => v > 0);
+  if (!positive.length) return [];
+  const threshold = Math.max(0.12, percentile(positive, 70));
+  const picks: number[] = [];
+  const candidates = novelty
+    .map((value, index) => ({ value, index }))
+    .filter(({ value, index }) => value >= threshold && value >= (novelty[index - 1] ?? -1) && value >= (novelty[index + 1] ?? -1))
+    .sort((a, b) => b.value - a.value);
+  for (const c of candidates) if (picks.every((p) => Math.abs(p - c.index) >= 4)) picks.push(c.index);
+  return picks.sort((a, b) => a - b).map((index) => downbeats[index]!).filter((t) => Number.isFinite(t));
+}
+
 export function findSections(
   downbeats: number[],
   energy: number[],
@@ -573,6 +652,8 @@ export function findSections(
   refineDrop?: (t: number) => number,
   /** Nível médio do subgrave em [a, b): acha drops que um riser alto esconderia da energia total. */
   bassMean?: (a: number, b: number) => number,
+  /** Fronteiras de estrutura pela textura (timbre/harmonia): blocos nunca se fundem por cima delas. */
+  structure: number[] = [],
 ): { sections: Section[]; drops: number[] } {
   const eAt = (a: number, b: number) => {
     const i0 = Math.floor(a / stepS);
@@ -603,13 +684,20 @@ export function findSections(
 
   // seções: blocos de 4 compassos (ou 8 s se não houver compassos confiáveis), com um limite exatamente em cada drop
   const base: number[] = downbeats.length >= 8 ? downbeats.filter((_, i) => i % 4 === 0) : Array.from({ length: Math.ceil(durationS / 8) }, (_, i) => i * 8);
-  const grid = [...base.filter((g) => drops.every((d) => Math.abs(g - d) >= 2)), ...drops, 0].sort((a, b) => a - b);
+  const structural = structure.filter((t) => t > 2 && t < durationS - 2 && drops.every((d) => Math.abs(t - d) >= 2));
+  const grid = [
+    ...base.filter((g) => drops.every((d) => Math.abs(g - d) >= 2) && structural.every((t) => Math.abs(g - t) >= 1.5)),
+    ...structural,
+    ...drops,
+    0,
+  ].sort((a, b) => a - b);
   const uniq: number[] = [];
   for (const g of grid) if (!uniq.length || g - uniq.at(-1)! > 0.01) uniq.push(g);
   grid.length = 0;
   grid.push(...uniq, durationS);
   // junta blocos vizinhos com energia parecida (nunca atravessa um drop)
   const dropAt = new Set(drops);
+  const hardBoundary = new Set(structural);
   const blocks: { s: number; e: number; en: number }[] = [];
   for (let i = 0; i + 1 < grid.length; i++) {
     const s = grid[i]!;
@@ -617,10 +705,30 @@ export function findSections(
     if (e - s < 0.5) continue;
     const en = eAt(s, e);
     const prev = blocks.at(-1);
-    if (prev && !dropAt.has(s) && Math.abs(prev.en - en) < 0.08) {
+    if (prev && !dropAt.has(s) && !hardBoundary.has(s) && Math.abs(prev.en - en) < 0.08) {
       prev.e = e;
       prev.en = eAt(prev.s, e);
     } else blocks.push({ s, e, en });
+  }
+  // trechos curtos demais (< ~2 compassos) são ruído da segmentação: entram no vizinho de energia
+  // mais parecida (nunca apagam o início de um drop)
+  const barS = downbeats.length >= 2 ? (downbeats.at(-1)! - downbeats[0]!) / (downbeats.length - 1) : 2;
+  const minBlockS = Math.max(3.5, barS * 2);
+  for (let i = 0; i < blocks.length && blocks.length > 2; i++) {
+    const b = blocks[i]!;
+    if (b.e - b.s >= minBlockS || dropAt.has(b.s)) continue;
+    const prev = blocks[i - 1];
+    const next = blocks[i + 1];
+    const intoPrev = prev && (!next || dropAt.has(next.s) || Math.abs(prev.en - b.en) <= Math.abs(next.en - b.en));
+    if (intoPrev && prev) {
+      prev.e = b.e;
+      prev.en = eAt(prev.s, prev.e);
+    } else if (next) {
+      next.s = b.s;
+      next.en = eAt(next.s, next.e);
+    } else continue;
+    blocks.splice(i, 1);
+    i--;
   }
   const ens = blocks.map((b) => b.en);
   const hi = percentile(ens, 75);
@@ -816,7 +924,8 @@ export function analyzeMusic(samples: Float32Array, sampleRate: number): MusicAn
     for (let i = i0; i < i1; i++) sum += level[i]!;
     return i1 > i0 ? sum / (i1 - i0) : 0;
   };
-  const { sections, drops } = findSections(downbeats, energy, stepS, durationS, beats, (t) => refineDropTime(t, beats, downbeats, o, energy, stepS), bassMean);
+  const structure = structuralBoundaries(samples, sampleRate, downbeats);
+  const { sections, drops } = findSections(downbeats, energy, stepS, durationS, beats, (t) => refineDropTime(t, beats, downbeats, o, energy, stepS), bassMean, structure);
   const events = detectMusicEvents(o, energy, stepS, durationS, confidence, sections, drops);
   const onsetDensity = mean(Array.from(o.env).map((v) => (v > 0.3 ? 1 : 0))) * o.rate; // ataques/s
   const intensity = Math.round(Math.max(0, Math.min(100, 70 * mean(energy) + 6 * Math.min(5, onsetDensity))));
