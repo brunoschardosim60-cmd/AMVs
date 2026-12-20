@@ -3222,8 +3222,9 @@ function generateInner(project: Project, music: MusicInput, episodes: EpisodeInp
         : [{ curve: fastIn, impactAtUs: internalImpactUs, slowFirst: false }, { curve: slowFirst, impactAtUs: 0, slowFirst: true }];
       for (const variant of variants) {
         const probe = baseClip(v1.id, c.ep.assetId, sl.startS, len, srcIn, '', { keyframes: { speed: variant.curve } });
-        const totalUs = speedCurveTotal(probe);
-        const beforeUs = speedCurveIntegral(probe, variant.impactAtUs);
+        // as integrais da curva vêm em SEGUNDOS de origem (valor × tempo); aqui tudo é em µs
+        const totalUs = speedCurveTotal(probe) * S;
+        const beforeUs = speedCurveIntegral(probe, variant.impactAtUs) * S;
         const rampIn = c.shot.peakS - beforeUs / S;
         const rampOut = rampIn + totalUs / S;
         // câmera lenta só onde há movimento de verdade no trecho lento: anime segura o desenho

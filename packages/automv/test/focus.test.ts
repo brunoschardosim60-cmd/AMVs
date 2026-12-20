@@ -305,7 +305,9 @@ describe('golpe na batida', () => {
     const same = run([makeEpisode(30)], { focus: 'fight', hitSync: true }).on('V1');
     for (const clip of same.filter((c) => c.keyframes.speed?.length)) {
       expect(clip.reason).toMatch(/rampa de velocidade|câmera lenta no golpe/);
-      expect(clip.sourceOutUs - clip.sourceInUs).toBeCloseTo(speedCurveTotal(clip), -3);
+      // a curva cobre exatamente o trecho de origem (integral em segundos → µs)
+      expect(Math.abs(clip.sourceOutUs - clip.sourceInUs - speedCurveTotal(clip) * 1e6)).toBeLessThan(2);
+      expect(clip.sourceOutUs - clip.sourceInUs).toBeGreaterThan(clip.durationUs * 0.3);
     }
   });
 
@@ -335,7 +337,9 @@ describe('golpe na batida', () => {
     const ramps = withMotion(0.12);
     expect(ramps.length).toBeGreaterThan(0);
     for (const clip of ramps) {
-      expect(clip.sourceOutUs - clip.sourceInUs).toBeCloseTo(speedCurveTotal(clip), -3);
+      // a curva cobre exatamente o trecho de origem (integral em segundos → µs)
+      expect(Math.abs(clip.sourceOutUs - clip.sourceInUs - speedCurveTotal(clip) * 1e6)).toBeLessThan(2);
+      expect(clip.sourceOutUs - clip.sourceInUs).toBeGreaterThan(clip.durationUs * 0.3);
       const values = clip.keyframes.speed!.map((k) => k.value);
       expect(Math.min(...values)).toBeLessThan(0.5);
     }

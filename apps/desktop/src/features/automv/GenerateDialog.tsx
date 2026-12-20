@@ -11,6 +11,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ProjectSession } from '../../core/session';
 import { stripProvisionalV2Cutouts, upgradeGeneratedV2Cutouts } from '../../core/cutout';
 import { placeTextAwayFromFaces } from '../../core/textPlacement';
+import { dropFrozenSlowMotion } from '../../core/slowMotionCheck';
 import { useApp, useLibraryVersion, useSessionVersion } from '../../store';
 import { displayTitle, recommend, STYLE_THEME } from '@amv/music';
 import { applyCommand, clipEndUs, isInternalCutoutAsset, newId, sourceTimeAt, type Clip, type Project } from '@amv/project';
@@ -1588,6 +1589,17 @@ export function GenerateDialog({
         } catch {
           // sem recorte neural: mantém as posições calculadas na geração
         }
+        // câmera lenta conferida nos quadros de verdade: desenho parado depois do golpe vira
+        // "congelado" em câmera lenta, então ali a rampa sai
+        try {
+          setGenerationStep('Conferindo a câmera lenta quadro a quadro...');
+          const env = await session.mediaEnv();
+          const slow = await dropFrozenSlowMotion(env.runner, session.project, finalCommands);
+          finalCommands = slow.commands;
+          if (slow.removed > 0) r.warnings.push(`Câmera lenta retirada de ${slow.removed} golpe(s) em que o desenho fica parado (virava quadro congelado).`);
+        } catch {
+          // sem FFmpeg disponível: mantém as rampas escolhidas pela análise
+        }
       } else {
         finalCommands = stripProvisionalV2Cutouts(session.project, r.commands);
       }
@@ -3126,5 +3138,5 @@ function TitleWordField({ value, onChange, disabled }: { value: string; onChange
 
 /** Mensagens do resultado que são informação (o que foi feito), não alerta. */
 function isInfoNote(message: string): boolean {
-  return /^(Personagem recortado por IA|Letra\/fala afastada do rosto)/.test(message);
+  return /^(Personagem recortado por IA|Letra\/fala afastada do rosto|Câmera lenta retirada)/.test(message);
 }
