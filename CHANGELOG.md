@@ -25,6 +25,7 @@
 - **Letra fora do rosto também quando o verso atravessa planos:** cada plano em que o texto aparece conta (antes só o plano do meio do texto, e o quadro lido podia cair fora do plano).
 - **Tela "AMV pronto":** os pontos para conferir levam direto ao trecho na timeline; o que foi feito (recorte do personagem, letra afastada do rosto) aparece como informação, não como alerta; reserva de cena só vira aviso quando teve de reaproveitar trecho já usado.
 - **Editor:** "Gerar meu AMV" em destaque quando o projeto ainda não tem vídeo; prévia maior na abertura (a timeline começa com até 48% da janela).
+- **Análise do episódio não fica mais parada em 97%:** a procura de legenda gravada na imagem grava a faixa da imagem num arquivo temporário (como a etapa de cortes) em vez de mandar ~90 MB pela saída padrão do FFmpeg até a tela, o que no app instalado deixava a etapa lentíssima.
 - **Revisão final do diretor (`final-polish.ts`):** nova camada depois do torneio e do auto-reparo: cor, P&B, legenda gravada, legendas (fala × letra, tempo de leitura, duplicadas), tela preta, cortes na batida e repetição. Cada ajuste fica no motivo do clipe e a tela "AMV pronto" mostra a lista.
 - **Legendas da música por padrão:** "Extrair da música automaticamente" vem ligado; sem reconhecimento de voz, a geração segue e avisa.
 - **Interface:** cartão "O que o diretor vai fazer" no automático, duração em m:ss, trecho da música explicado no modo música inteira.

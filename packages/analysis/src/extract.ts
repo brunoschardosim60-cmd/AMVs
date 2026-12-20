@@ -175,7 +175,8 @@ export async function analyzeEpisodeFile(runner: ProcessRunner, originalPath: st
   // legenda gravada na imagem: a montagem esconde nos cortes da música e mantém só nas falas
   report(0.86, 'Procurando legenda gravada na imagem');
   try {
-    a.burnedSubtitles = await scanBurnedSubtitles(runner, videoPath, durationS, speech, signal, (f) => report(0.86 + 0.13 * f, 'Procurando legenda gravada na imagem'));
+    const bandScratch = scratch ? { ...scratch, path: scratch.path.replace(/\.txt$/, '') + '-legenda.raw' } : undefined;
+    a.burnedSubtitles = await scanBurnedSubtitles(runner, videoPath, durationS, speech, signal, (f) => report(0.86 + 0.13 * f, 'Procurando legenda gravada na imagem'), bandScratch);
   } catch (e) {
     if (e instanceof CancelledError) throw e;
     a.burnedSubtitles = undefined;

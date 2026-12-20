@@ -113,11 +113,55 @@ export async function scanBurnedSubtitles(
   speech: SpeechSegment[],
   signal?: AbortSignal,
   onProgress?: (fraction: number) => void,
+  scratch?: { path: string; read(path: string): Promise<Uint8Array>; remove(path: string): Promise<void> },
 ): Promise<BurnedSubtitles | null> {
   const frameBytes = BAND_W * BAND_H;
   const samples: BandSample[] = [];
-  let pending = new Uint8Array(0);
+  const takeSamples = (bytes: Uint8Array) => {
+    let offset = 0;
+    while (bytes.length - offset >= frameBytes) {
+      const t = samples.length / SAMPLE_FPS;
+      samples.push(analyzeBandSample(bytes.subarray(offset, offset + frameBytes), t));
+      offset += frameBytes;
+    }
+    return offset;
+  };
   const vf = `fps=${SAMPLE_FPS},scale=960:-2,crop=iw*0.8:ih*${BAND_SPAN}:iw*0.1:ih*${BAND_TOP},scale=${BAND_W}:${BAND_H},format=gray`;
+  if (scratch) {
+    // No app, ~90 MB de faixa da imagem pela saída padrão viravam milhares de mensagens entre o
+    // FFmpeg e a tela (a análise "travava" em 97%). Como na etapa de cortes: o FFmpeg grava num
+    // arquivo temporário, o progresso vem do "-progress" e o arquivo é lido uma vez no fim.
+    let last = -1;
+    const r = await runner.run(
+      'ffmpeg',
+      ['-hide_banner', '-nostdin', '-loglevel', 'error', '-progress', 'pipe:1', '-nostats', '-i', videoPath, '-an', '-sn', '-dn', '-vf', vf, '-f', 'rawvideo', '-y', scratch.path],
+      {
+        signal,
+        onStdout: (chunk: string) => {
+          const m = chunk.match(/out_time_(?:us|ms)=(\d+)/);
+          if (!m) return;
+          const f = Math.min(1, Number(m[1]) / 1e6 / Math.max(1, durationS));
+          if (f - last >= 0.01) {
+            last = f;
+            onProgress?.(f);
+          }
+        },
+      },
+    );
+    if (signal?.aborted) {
+      await scratch.remove(scratch.path).catch(() => undefined);
+      throw new CancelledError();
+    }
+    if (r.code !== 0) {
+      await scratch.remove(scratch.path).catch(() => undefined);
+      throw new ToolError('ffmpeg', r.code, r.stderr);
+    }
+    const bytes = await scratch.read(scratch.path);
+    await scratch.remove(scratch.path).catch(() => undefined);
+    takeSamples(bytes);
+    return summarizeBurnedSubtitles(samples, speech);
+  }
+  let pending = new Uint8Array(0);
   const r = await runner.run(
     'ffmpeg',
     ['-hide_banner', '-nostdin', '-loglevel', 'error', '-i', videoPath, '-an', '-sn', '-dn', '-vf', vf, '-f', 'rawvideo', 'pipe:1'],
@@ -127,13 +171,7 @@ export async function scanBurnedSubtitles(
         const merged = new Uint8Array(pending.length + bytes.length);
         merged.set(pending, 0);
         merged.set(bytes, pending.length);
-        let offset = 0;
-        while (merged.length - offset >= frameBytes) {
-          const t = samples.length / SAMPLE_FPS;
-          samples.push(analyzeBandSample(merged.subarray(offset, offset + frameBytes), t));
-          offset += frameBytes;
-        }
-        pending = merged.slice(offset);
+        pending = merged.slice(takeSamples(merged));
         onProgress?.(Math.min(1, samples.length / SAMPLE_FPS / Math.max(1, durationS)));
       },
     },
