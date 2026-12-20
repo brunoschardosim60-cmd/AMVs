@@ -1,15 +1,17 @@
-import { impactScore, parseSubtitles, decodeSubtitleBytes, SCENE_EMOTIONS, shotKey, type Cue, type SceneEmotion, type SpeechSegment } from '@amv/analysis';
-import { buildCreativeBrief, canonicalizeEpisodeVision, chooseMusicRange, creativeEmphasis, DEFAULT_CREATIVE_PROFILES, generateAmv, generateBestAmv, isBuiltInCreativeProfile, lyricCueKey, planFootage, planNarrative, prepareCreativeDirectionSession, prepareLocalizedRegeneration, qualityIssueSummary, recommendEpisodePreset, recommendStyle, reviewGeneratedAssembly, scoreSpeechCandidate, STYLE_EDITORIAL_GOALS, STYLES, suggestMusicRanges, type AssemblyScoreBreakdown, type CreativeDirectionOverrides, type CreativeProfile, type EditorialDirection, type EpisodeInput, type GenerateOptions, type GlobalQualityReport, type LocalizedRegenerationResult, type LyricTypographyStyle, type OrganizationMode, type StyleId } from '@amv/automv';
+import { impactScore, parseSubtitles, decodeSubtitleBytes, SCENE_EMOTIONS, shotKey, type Cue, type MusicAnalysis, type SceneEmotion, type SpeechSegment } from '@amv/analysis';
+import { buildCreativeBrief, canonicalizeEpisodeVision, chooseMusicRange, creativeEmphasis, fullSongSpan, DEFAULT_CREATIVE_PROFILES, generateAmv, generateBestAmv, isBuiltInCreativeProfile, lyricCueKey, planFootage, planNarrative, prepareCreativeDirectionSession, prepareLocalizedRegeneration, qualityIssueSummary, recommendEpisodePreset, recommendStyle, reviewGeneratedAssembly, scoreSpeechCandidate, STYLE_EDITORIAL_GOALS, STYLES, bestMusicWindows, type AssemblyScoreBreakdown, type CreativeDirectionOverrides, type CreativeProfile, type EditorialDirection, type EpisodeInput, type GenerateOptions, type FinalReviewReport, type GlobalQualityReport, type LocalizedRegenerationResult, type LyricTypographyStyle, type OrganizationMode, type StyleId } from '@amv/automv';
 import { characterCounts, normLabel, pickAudioStreamByLanguage, type EpisodeVision, type VisionScope } from '@amv/analysis';
 import { alignUntimedLyrics, alignUntimedLyricsWithFallback, promoteAlignedCuesForTypography } from '@amv/subtitles';
 import { isLocal, loadAiSettings, secretName } from '../../core/aiSettings';
 import { loadCreativeProfiles, saveCreativeProfiles } from '../../core/creativeProfiles';
 import { extractTranscriptWords, mergeSpeechSegments, transcribeAudioSlice, transcribeMediaAsset, translateTextsAuto } from '../../core/transcription';
 import { getAnalysisReadiness } from './analysis-readiness';
-import { Download, Flame, Heart, Mic, Music2, Sparkles, Type, Wand2, Zap } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Download, Flame, Heart, Mic, Music2, Sparkles, Type, Wand2, Wrench, Zap } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ProjectSession } from '../../core/session';
 import { stripProvisionalV2Cutouts, upgradeGeneratedV2Cutouts } from '../../core/cutout';
+import { placeTextAwayFromFaces } from '../../core/textPlacement';
+import { dropFrozenSlowMotion } from '../../core/slowMotionCheck';
 import { useApp, useLibraryVersion, useSessionVersion } from '../../store';
 import { displayTitle, recommend, STYLE_THEME } from '@amv/music';
 import { applyCommand, clipEndUs, isInternalCutoutAsset, newId, sourceTimeAt, type Clip, type Project } from '@amv/project';
@@ -35,7 +37,9 @@ const TYPOGRAPHY_PREVIEW_PILLS: { id: LyricTypographyStyle; label: string; sampl
 
 const ICONS: Record<StyleId, typeof Flame> = { hype: Flame, rapido: Zap, superacao: Sparkles, letra: Type, discurso: Mic, emocional: Heart };
 const INTENSITY = ['Suave', 'Moderada', 'Intensa', 'Extrema'] as const;
-const DURATIONS = [15, 30, 45, 60, 90];
+const DURATIONS = [15, 30, 45, 60, 90, 120];
+/** 30 s · 1 min · 1:30 · 2 min */
+const durationLabel = (d: number) => (d < 60 ? `${d} s` : d % 60 === 0 ? `${d / 60} min` : `${Math.floor(d / 60)}:${String(d % 60).padStart(2, '0')}`);
 const S = 1_000_000;
 const mmss = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
 
@@ -91,10 +95,15 @@ export function GenerateDialog({
   const [autonomousSpeech, setAutonomousSpeech] = useState(true);
   const [style, setStyle] = useState<StyleId>('hype');
   const [styleMode, setStyleMode] = useState<'auto' | 'manual'>('auto');
+  // palavra gigante atrás do personagem no drop (ex.: nome do personagem)
+  const [titleText, setTitleText] = useState('');
   const [musicDriveMode, setMusicDriveMode] = useState<'lyric-kinetic' | 'pure-rhythm' | 'lyric-verse' | 'narrative-climax'>('lyric-kinetic');
-  const [autoExtractMusicLyrics, setAutoExtractMusicLyrics] = useState(false);
+  // letra da música na tela por padrão: extrai do áudio (Whisper) quando não há .LRC/.SRT
+  const [autoExtractMusicLyrics, setAutoExtractMusicLyrics] = useState(true);
   const [intensity, setIntensity] = useState<0 | 1 | 2 | 3>(2);
-  const [duration, setDuration] = useState(30);
+  const [durationChoice, setDuration] = useState(30);
+  /** AMV do tamanho da música inteira (do primeiro ao último som). */
+  const [fullSong, setFullSong] = useState(false);
   const [localizedStartS, setLocalizedStartS] = useState((localizedRange?.startUs ?? 0) / S);
   const [localizedEndS, setLocalizedEndS] = useState((localizedRange?.endUs ?? 0) / S);
   const [voiceMoments, setVoiceMoments] = useState(2);
@@ -156,6 +165,7 @@ export function GenerateDialog({
       unifiedHighlights: string[];
     };
     globalQuality?: GlobalQualityReport;
+    finalReview?: FinalReviewReport;
   } | null>(null);
   const [previewDirectionOpen, setPreviewDirectionOpen] = useState(false);
   const [creativeOverrides, setCreativeOverrides] = useState<CreativeDirectionOverrides>({});
@@ -265,6 +275,7 @@ export function GenerateDialog({
     setStyle(smartPreset.style);
     setStyleMode('manual');
     setIntensity(smartPreset.intensity);
+    setFullSong(false);
     setDuration(smartPreset.durationS);
     if (smartPreset.musicStartS !== null) setMusicStart(smartPreset.musicStartS);
     setEditorialDirection(smartPreset.editorialDirection);
@@ -289,15 +300,34 @@ export function GenerateDialog({
         .slice(0, 8),
     [inputs],
   );
+  const songSpan = useMemo(() => (music ? fullSongSpan(music) : null), [music]);
+  const duration = fullSong && songSpan ? songSpan.durationS : durationChoice;
+  const totalEpisodeS = useMemo(() => inputs.reduce((sum, ep) => sum + (ep.analysis.durationS || 0), 0), [inputs]);
+  // No automático, o AMV acompanha a música inteira quando há episódio suficiente (≥ 3× a música)
+  const autoFullSongFor = useRef<string | null>(null);
+  useEffect(() => {
+    if (!songSpan || directorMode !== 'autonomous' || autoFullSongFor.current === musicId) return;
+    autoFullSongFor.current = musicId;
+    setFullSong(totalEpisodeS >= songSpan.durationS * 3);
+  }, [songSpan, directorMode, musicId, totalEpisodeS]);
   const plan = useMemo(
     () => (music && inputs.length ? planFootage(inputs, { style: selectedStyle, intensity, durationS: duration, focus, sequenceIds: seqIds, exclude: excluded, seed, characters, editorialDirection }, music) : null),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [music, inputs, selectedStyle, intensity, duration, focus, seqIds.join(','), excluded.join(','), seed, characters.join(','), editorialDirection],
   );
-  const ranges = useMemo(() => (music && plan ? suggestMusicRanges(music, duration, plan.fit, 3) : []), [music, plan, duration]);
+  // o melhor trecho para a duração E para a intenção (luta explode cedo, superação sobe e explode
+  // depois da metade…), começando e terminando em frase da música e sem cortar verso no meio
+  const ranges = useMemo(
+    () => (music && plan ? bestMusicWindows(music, duration, { style: selectedStyle, fit: plan.fit, lyrics: lyrics?.cues }, 3) : []),
+    [music, plan, duration, selectedStyle, lyrics?.cues],
+  );
   // o trecho escolhido só vale enquanto ainda é uma das sugestões (mudou duração/estilo/luta: volta ao automático)
-  const chosenStart = ranges.some((r) => r.startS === musicStart) ? musicStart : null;
-  const musicMapRange = music ? chooseMusicRange(music, duration, chosenStart) : null;
+  const chosenStart = fullSong && songSpan ? songSpan.startS : ranges.some((r) => r.startS === musicStart) ? musicStart : null;
+  // o que vai para a geração é exatamente o trecho mostrado (no automático, a 1ª sugestão)
+  const chosenWindow = fullSong ? null : ranges.find((r) => r.startS === chosenStart) ?? ranges[0] ?? null;
+  const genStart = fullSong && songSpan ? songSpan.startS : chosenWindow?.startS ?? null;
+  const genDuration = fullSong ? duration : chosenWindow ? Math.round((chosenWindow.endS - chosenWindow.startS) * 100) / 100 : duration;
+  const musicMapRange = music ? chooseMusicRange(music, genDuration, genStart) : null;
   const creativePreviewSession = useMemo(() => {
     if (!previewDirectionOpen || !music || !inputs.length || !selectedMusic) return null;
     return prepareCreativeDirectionSession({
@@ -307,8 +337,8 @@ export function GenerateDialog({
       options: {
         style: selectedStyle,
         intensity,
-        durationS: duration,
-        musicStartS: chosenStart,
+        durationS: genDuration,
+        musicStartS: genStart,
         lyrics: lyrics?.cues,
         useSpeech: directorMode === 'autonomous' ? autonomousSpeech : voiceMoments > 0,
         organizationMode: directorMode === 'autonomous' ? 'free' : organizationMode,
@@ -325,8 +355,8 @@ export function GenerateDialog({
     inputs,
     selectedStyle,
     intensity,
-    duration,
-    chosenStart,
+    genDuration,
+    genStart,
     lyrics?.cues,
     directorMode,
     autonomousSpeech,
@@ -461,7 +491,7 @@ export function GenerateDialog({
         return null;
       }
       const key = settings.provider.needsKey ? await platform.secrets.get(secretName(settings.presetId)) : null;
-      const musicRange = music ? chooseMusicRange(music, duration, chosenStart) : null;
+      const musicRange = music ? chooseMusicRange(music, genDuration, genStart) : null;
       const lyricCues = lyrics?.cues
         .filter((cue) => !musicRange || (cue.endS > musicRange[0] && cue.startS < musicRange[1]))
         .sort((a, b) => impactScore(b.text) - impactScore(a.text))
@@ -730,7 +760,7 @@ export function GenerateDialog({
     }
   };
 
-  const extractLyricsFromMusic = async (): Promise<Cue[] | null> => {
+  const extractLyricsFromMusic = async (options: { silent?: boolean } = {}): Promise<Cue[] | null> => {
     if (!platform || !selectedMusic || lyricsSyncing) return null;
     const audioIndex = selectedMusic.probe?.audio[0]?.index;
     if (audioIndex === undefined) {
@@ -820,7 +850,7 @@ export function GenerateDialog({
       });
       return finalCues;
     } catch (error) {
-      if ((error as Error).name !== 'AbortError') toast({ tone: 'error', title: 'Não deu para extrair a letra', body: (error as Error).message });
+      if ((error as Error).name !== 'AbortError' && !options.silent) toast({ tone: 'error', title: 'Não deu para extrair a letra', body: (error as Error).message });
       return null;
     } finally {
       transcriptionAbort.current = null;
@@ -1054,10 +1084,12 @@ export function GenerateDialog({
       ) {
         setGenerationStep('Analisando música e extraindo a letra...');
         setGenerationProgress(6);
-        const extracted = await extractLyricsFromMusic();
+        const extracted = await extractLyricsFromMusic({ silent: true });
         if (extracted?.length) {
           resolvedLyrics = extracted;
           if (translateLyricsToPt) lyricsTranslatedToPt = true;
+        } else {
+          automaticSpeechWarnings.push('A letra da música não foi extraída (música instrumental ou reconhecimento de voz indisponível). Cole a letra ou importe um .LRC para ver a letra na tela.');
         }
       }
       if (resolvedLyrics?.length && translateLyricsToPt && !lyricsTranslatedToPt) {
@@ -1349,14 +1381,17 @@ export function GenerateDialog({
       }
       const opts: GenerateOptions = {
         autonomous: isAutonomous,
+        // clima escolhido no automático: o diretor decide o resto, mas não troca a intenção
+        ...(isAutonomous && styleMode === 'manual' ? { lockedStyle: style } : {}),
+        ...(titleText.trim() ? { titleText: titleText.trim() } : {}),
         useSfx: effectiveUseSfx,
         sfxMode,
         animeHitAudio: isAutonomous,
         sfxAssets,
         style: selectedStyle,
         intensity,
-        durationS: duration,
-        musicStartS: chosenStart,
+        durationS: genDuration,
+        musicStartS: genStart,
         lyrics: resolvedLyrics,
         lyricSceneMatches: effectiveLyricSceneMatches,
         lyricStyle,
@@ -1391,8 +1426,8 @@ export function GenerateDialog({
         options: {
           style: selectedStyle,
           intensity,
-          durationS: duration,
-          musicStartS: chosenStart,
+          durationS: genDuration,
+          musicStartS: genStart,
           lyrics: resolvedLyrics,
           useSpeech: effectiveVoiceMoments > 0,
           organizationMode: isAutonomous ? 'free' : organizationMode,
@@ -1405,7 +1440,7 @@ export function GenerateDialog({
       opts.creativeSession = activeCreativeSession;
       setGenerationStep(
         isAutonomous
-          ? 'Modo Livre · Avaliando 5 montagens completas e auto-reparando a melhor...'
+          ? `Modo Livre · Avaliando ${duration >= 120 ? 3 : 5} montagens completas, revisando e corrigindo a melhor...`
           : 'Avaliando variações candidatas e auto-reparando a melhor...',
       );
       setGenerationProgress(56);
@@ -1416,7 +1451,8 @@ export function GenerateDialog({
         music: { assetId: m.id, name: m.name, analysis: music },
         episodes: directorInputs,
         options: opts,
-        candidateCount: isAutonomous ? 5 : 3,
+        // música inteira: 3 montagens completas já cobrem as variações sem travar a tela por minutos
+        candidateCount: duration >= 120 ? 3 : isAutonomous ? 5 : 3,
       });
       const r = tournament.winner.generated;
       const brief = tournament.winner.brief;
@@ -1540,9 +1576,29 @@ export function GenerateDialog({
         try {
           const up = await upgradeGeneratedV2Cutouts(platform, session, session.project, r.commands);
           finalCommands = up.commands;
-          if (up.upgraded > 0) r.warnings.push('Recortes reais gerados: ' + up.upgraded + (up.engine ? ' (' + up.engine + ')' : '') + '.');
+          if (up.upgraded > 0) r.warnings.push(`Personagem recortado por IA em ${up.upgraded} momento(s) (destaque no drop e nos picos).`);
         } catch {
           finalCommands = stripProvisionalV2Cutouts(session.project, r.commands);
+        }
+        // letra e fala de impacto nunca em cima do rosto: recorta o personagem e afasta o texto
+        try {
+          setGenerationStep('Afastando a letra do rosto dos personagens...');
+          const placed = await placeTextAwayFromFaces(platform, session.project, finalCommands);
+          finalCommands = placed.commands;
+          if (placed.moved > 0) r.warnings.push(`Letra/fala afastada do rosto dos personagens em ${placed.moved} trecho(s).`);
+        } catch {
+          // sem recorte neural: mantém as posições calculadas na geração
+        }
+        // câmera lenta conferida nos quadros de verdade: desenho parado depois do golpe vira
+        // "congelado" em câmera lenta, então ali a rampa sai
+        try {
+          setGenerationStep('Conferindo a câmera lenta quadro a quadro...');
+          const env = await session.mediaEnv();
+          const slow = await dropFrozenSlowMotion(env.runner, session.project, finalCommands);
+          finalCommands = slow.commands;
+          if (slow.removed > 0) r.warnings.push(`Câmera lenta retirada de ${slow.removed} golpe(s) em que o desenho fica parado (virava quadro congelado).`);
+        } catch {
+          // sem FFmpeg disponível: mantém as rampas escolhidas pela análise
         }
       } else {
         finalCommands = stripProvisionalV2Cutouts(session.project, r.commands);
@@ -1576,6 +1632,7 @@ export function GenerateDialog({
       setResult({
         warnings: r.warnings,
         text: summaryText,
+        finalReview: r.finalReview,
         stats: {
           cuts: s.cuts,
           dropS: s.drop,
@@ -1818,24 +1875,73 @@ export function GenerateDialog({
         <div className="max-h-[68vh] space-y-3 overflow-y-auto pr-1">
           {result.stats && (
             <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-              {stat(`${Math.round(result.stats.durationS)} s`, result.stats.styleLabel || 'duração')}
+              {stat(result.stats.durationS >= 60 ? mmss(result.stats.durationS) : `${Math.round(result.stats.durationS)} s`, result.stats.styleLabel || 'duração')}
               {stat(String(result.stats.cuts), 'cortes na batida')}
               {stat(result.stats.dropS !== null ? mmss(result.stats.dropS) : '—', 'drop')}
               {stat(String(result.stats.hits), 'golpes no tempo')}
             </div>
           )}
-          {result.review.issues.length > 0 && (
+          {result.finalReview && result.finalReview.checks.length > 0 && (
+            <div className="rounded-md border border-line-soft p-3">
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <p className="text-xs font-semibold text-ink">Revisão final do diretor</p>
+                <span className="tnum text-2xs text-muted">
+                  {result.finalReview.fixes > 0 ? `${result.finalReview.fixes} ajuste(s) aplicados · ` : ''}
+                  {result.finalReview.checks.filter((check) => check.status !== 'warn').length}/{result.finalReview.checks.length} itens aprovados
+                </span>
+              </div>
+              <ul className="space-y-1.5">
+                {result.finalReview.checks.map((check) => (
+                  <li key={check.id} className="flex items-start gap-2 text-xs">
+                    {check.status === 'warn' ? (
+                      <AlertTriangle size={14} className="mt-px shrink-0 text-warn" />
+                    ) : check.status === 'fixed' ? (
+                      <Wrench size={14} className="mt-px shrink-0 text-violet" />
+                    ) : (
+                      <CheckCircle2 size={14} className="mt-px shrink-0 text-ok" />
+                    )}
+                    <span className="text-ink-soft">
+                      <span className="font-medium text-ink">{check.label}:</span> {check.detail}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {result.review.issues.some((issue) => issue.severity !== 'low') && (
+            <div className="rounded-md border border-line-soft p-3 text-xs text-ink-soft">
+              <p className="mb-1.5 font-medium text-ink">Vale conferir (clique para ir ao trecho)</p>
+              <ul className="space-y-1">
+                {result.review.issues.filter((issue) => issue.severity !== 'low').map((issue, index) => (
+                  <li key={issue.startUs + ':' + issue.type + ':' + index}>
+                    <button
+                      type="button"
+                      className="text-left hover:text-ink"
+                      onClick={() => {
+                        useEditor.getState().setPlayhead(issue.startUs);
+                        try {
+                          getPlayer(session).seek(issue.startUs);
+                        } catch {}
+                        onClose();
+                      }}
+                    >
+                      <span className="tnum text-violet-strong underline-offset-2 hover:underline">{mmss(issue.startUs / S)}</span> · {issue.suggestion}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {result.warnings.some(isInfoNote) && (
             <ul className="space-y-1 rounded-md border border-line-soft p-3 text-xs text-ink-soft">
-              {result.review.issues.map((issue, index) => (
-                <li key={issue.startUs + ':' + issue.type + ':' + index}>
-                  <span className="tnum text-muted">{mmss(issue.startUs / S)}</span> · {issue.suggestion}
-                </li>
+              {result.warnings.filter(isInfoNote).map((w) => (
+                <li key={w} className="flex items-start gap-2"><CheckCircle2 size={13} className="mt-px shrink-0 text-ok" />{w}</li>
               ))}
             </ul>
           )}
-          {result.warnings.length > 0 && (
+          {result.warnings.some((w) => !isInfoNote(w)) && (
             <ul className="space-y-1 rounded-md border border-warn/30 bg-warn/10 p-3 text-xs text-ink-soft">
-              {result.warnings.map((w) => (
+              {result.warnings.filter((w) => !isInfoNote(w)).map((w) => (
                 <li key={w}>{w}</li>
               ))}
             </ul>
@@ -2097,13 +2203,27 @@ export function GenerateDialog({
                 <p className="mb-1.5 text-xs font-medium text-ink-soft">Duração do AMV</p>
                 <div className="flex flex-wrap gap-1">
                   {DURATIONS.map((d) => (
-                    <button key={d} type="button" onClick={() => setDuration(d)} className={`tnum rounded-control border px-2.5 py-1 text-xs ${duration === d ? 'border-violet bg-violet/15 font-semibold text-ink' : 'border-line text-muted hover:text-ink'}`}>
-                      {d} s
+                    <button key={d} type="button" onClick={() => { setFullSong(false); setDuration(d); }} className={`tnum rounded-control border px-2.5 py-1 text-xs ${!fullSong && durationChoice === d ? 'border-violet bg-violet/15 font-semibold text-ink' : 'border-line text-muted hover:text-ink'}`}>
+                      {durationLabel(d)}
                     </button>
                   ))}
+                  {songSpan && (
+                    <button
+                      type="button"
+                      title="O AMV acompanha a música do primeiro ao último som: intro, versos, refrões, ponte e final."
+                      onClick={() => setFullSong(true)}
+                      className={`tnum rounded-control border px-2.5 py-1 text-xs ${fullSong ? 'border-violet bg-violet/15 font-semibold text-ink' : 'border-line text-muted hover:text-ink'}`}
+                    >
+                      Música inteira · {mmss(songSpan.durationS)}
+                    </button>
+                  )}
                 </div>
               </div>
-              {ranges.length > 0 && (
+              {fullSong ? (
+                <p className="max-w-[260px] text-2xs leading-snug text-muted">
+                  Do primeiro ao último som: a calmaria dos versos conta o começo do episódio e as lutas entram no refrão e no drop.
+                </p>
+              ) : ranges.length > 0 && (
                 <label className="text-xs text-ink-soft">
                   Trecho da música
                   <select
@@ -2120,6 +2240,35 @@ export function GenerateDialog({
                   </select>
                 </label>
               )}
+            </div>
+
+            <div>
+              <p className="mb-1.5 text-xs font-medium text-ink-soft">Clima do AMV</p>
+              <div className="flex flex-wrap gap-1" role="radiogroup" aria-label="Clima do AMV">
+                {AUTO_MOODS.map((mood) => {
+                  const active = mood.style === null ? styleMode === 'auto' : styleMode === 'manual' && style === mood.style;
+                  return (
+                    <button
+                      key={mood.label}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      title={mood.hint}
+                      onClick={() => {
+                        if (mood.style === null) setStyleMode('auto');
+                        else { setStyle(mood.style); setStyleMode('manual'); }
+                      }}
+                      className={`rounded-control border px-2.5 py-1 text-xs ${active ? 'border-violet bg-violet/15 font-semibold text-ink' : 'border-line text-muted hover:text-ink'}`}
+                    >
+                      {mood.label}
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="mt-1 text-2xs leading-snug text-muted">
+                {AUTO_MOODS.find((mood) => (mood.style === null ? styleMode === 'auto' : styleMode === 'manual' && style === mood.style))?.hint
+                  ?? 'O diretor escolhe pelo episódio e pela música.'}
+              </p>
             </div>
 
             <div className="space-y-2 rounded-control border border-line-soft p-3">
@@ -2226,7 +2375,20 @@ export function GenerateDialog({
                   </label>
                 )}
               </div>
+              <TitleWordField value={titleText} onChange={setTitleText} disabled={!showText} />
             </div>
+
+            {music && inputs.length > 0 && (
+              <DirectorPlanCard
+                music={music}
+                range={musicMapRange}
+                fullSong={fullSong}
+                episodes={inputs}
+                showText={showText}
+                speech={autonomousSpeech}
+                hasLyrics={Boolean(lyrics?.cues.length)}
+              />
+            )}
 
             {charList.length > 0 && (
               <div className="rounded-control border border-line-soft p-2.5">
@@ -2310,10 +2472,20 @@ export function GenerateDialog({
                 <p className="mb-1.5 text-xs font-medium text-ink-soft">Duração</p>
                 <div className="flex flex-wrap gap-1">
                   {DURATIONS.map((d) => (
-                    <button key={d} type="button" onClick={() => setDuration(d)} className={`tnum rounded-control border px-2.5 py-1 text-xs ${duration === d ? 'border-violet bg-violet/10' : 'border-line text-muted hover:text-ink'}`}>
-                      {d} s
+                    <button key={d} type="button" onClick={() => { setFullSong(false); setDuration(d); }} className={`tnum rounded-control border px-2.5 py-1 text-xs ${!fullSong && durationChoice === d ? 'border-violet bg-violet/10' : 'border-line text-muted hover:text-ink'}`}>
+                      {durationLabel(d)}
                     </button>
                   ))}
+                  {songSpan && (
+                    <button
+                      type="button"
+                      title="O AMV acompanha a música do primeiro ao último som: intro, versos, refrões, ponte e final."
+                      onClick={() => setFullSong(true)}
+                      className={`tnum rounded-control border px-2.5 py-1 text-xs ${fullSong ? 'border-violet bg-violet/10' : 'border-line text-muted hover:text-ink'}`}
+                    >
+                      Música inteira · {mmss(songSpan.durationS)}
+                    </button>
+                  )}
                 </div>
               </div>
             )}
@@ -2325,7 +2497,7 @@ export function GenerateDialog({
                   <li>
                     <label className="flex items-start gap-2 text-xs">
                       <input type="radio" name="mrange" className="mt-0.5 accent-violet" checked={chosenStart === null} onChange={() => setMusicStart(null)} />
-                      <span>Automático</span>
+                      <span>Automático{ranges[0] ? <span className="tnum text-faint"> · {mmss(ranges[0].startS)}–{mmss(ranges[0].endS)}</span> : null}</span>
                     </label>
                   </li>
                   {ranges.map((r) => (
@@ -2337,6 +2509,7 @@ export function GenerateDialog({
                             {mmss(r.startS)}–{mmss(r.endS)}
                           </span>{' '}
                           <span className="text-2xs text-faint">{Math.round(r.score * 100)}%</span>
+                          {r.reasons.length > 0 && <span className="block text-2xs leading-snug text-faint">{r.reasons.slice(0, 2).join(' · ')}</span>}
                         </span>
                       </label>
                     </li>
@@ -2646,7 +2819,7 @@ export function GenerateDialog({
               inputs={inputs}
               seqIds={seqIds}
               lyrics={lyrics?.cues ?? null}
-              musicRange={music ? chooseMusicRange(music, duration, chosenStart) : null}
+              musicRange={music ? chooseMusicRange(music, genDuration, genStart) : null}
               onApply={setSuggestedMatches}
             />
           </div>
@@ -2828,6 +3001,9 @@ export function GenerateDialog({
                   Destacar personagem no drop (letra atrás)
                 </label>
               )}
+              {showText && useEffects && depthCutoutOnDrop && (
+                <div className="ml-5"><TitleWordField value={titleText} onChange={setTitleText} /></div>
+              )}
             </div>
 
             <div>
@@ -2887,4 +3063,80 @@ export function GenerateDialog({
       )}
     </Dialog>
   );
+}
+
+/** Resumo do que a direção automática vai fazer: deixa claro o "porquê" antes de gerar. */
+function DirectorPlanCard({ music, range, fullSong, episodes, showText, speech, hasLyrics }: {
+  music: MusicAnalysis;
+  range: [number, number] | null;
+  fullSong: boolean;
+  episodes: EpisodeInput[];
+  showText: boolean;
+  speech: boolean;
+  hasLyrics: boolean;
+}) {
+  const [a, b] = range ?? [0, music.durationS];
+  const order: string[] = [];
+  for (const section of music.sections) {
+    if (section.endS <= a + 0.5 || section.startS >= b - 0.5) continue;
+    if (order.at(-1) !== section.label) order.push(section.label);
+  }
+  const compact = order.length > 7 ? [...order.slice(0, 3), '…', ...order.slice(-3)] : order;
+  const drop = music.drops.find((d) => d >= a && d <= b);
+  const shots = episodes.reduce((sum, ep) => sum + ep.analysis.shots.length, 0);
+  const fights = episodes.reduce((sum, ep) => sum + (ep.analysis.sequences ?? []).filter((q) => q.kind === 'luta').length, 0);
+  const burned = episodes.filter((ep) => ep.analysis.burnedSubtitles).length;
+  const items = [
+    `${fullSong ? 'Música inteira' : 'Trecho'} (${mmss(b - a)}): ${compact.join(' → ')}${drop !== undefined ? ` · drop em ${mmss(drop)}` : ''}`,
+    `${shots} cenas e ${fights} luta(s): ${fullSong ? 'montagem com história — gancho com o fim do episódio, volta ao começo, escalada, fundo do poço antes do drop, virada no drop e final com a vitória' : 'as cenas mais fortes no clímax da música'}`,
+    burned ? 'Legenda gravada no episódio: escondida nos cortes da música, mantida só nas falas' : null,
+    showText ? `Legendas: ${speech ? 'falas no rodapé' : 'sem falas'}${hasLyrics ? ' e letra da música no centro' : ' (letra aparece se você extrair ou colar acima)'}` : null,
+    'Cor viva; preto e branco só como destaque (respiro antes do drop, personagem em destaque)',
+    'Revisão final: cor, legendas, ritmo, tela preta e repetição conferidos antes de entregar',
+  ].filter((item): item is string => Boolean(item));
+  return (
+    <div className="rounded-control border border-violet/25 bg-violet/5 p-3">
+      <p className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold text-ink">
+        <Sparkles size={13} className="text-violet" /> O que o diretor vai fazer
+      </p>
+      <ul className="space-y-1">
+        {items.map((item) => (
+          <li key={item} className="flex gap-1.5 text-2xs leading-snug text-ink-soft">
+            <span className="mt-[5px] size-1 shrink-0 rounded-full bg-violet/70" />
+            <span>{item}</span>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+/** Climas do modo automático: o usuário diz a intenção, o diretor faz o resto. */
+const AUTO_MOODS: { label: string; style: StyleId | null; hint: string }[] = [
+  { label: 'Automático', style: null, hint: 'O diretor escolhe pelo episódio e pela música.' },
+  { label: 'Luta', style: 'hype', hint: 'Explode cedo: rajadas de cortes na batida, clarões e câmera lenta no golpe.' },
+  { label: 'Superação', style: 'superacao', hint: 'Começa pesado, o fundo do poço antes da virada e a explosão depois da metade.' },
+  { label: 'Rápido', style: 'rapido', hint: 'Cortes de meia batida nos golpes; segura só nos trechos calmos.' },
+  { label: 'Emocional', style: 'emocional', hint: 'Poucos cortes, cenas longas e transições suaves.' },
+];
+
+function TitleWordField({ value, onChange, disabled }: { value: string; onChange: (value: string) => void; disabled?: boolean }) {
+  return (
+    <label className={`mt-1 block border-t border-line-soft pt-2 text-xs ${disabled ? 'opacity-50' : ''}`}>
+      <span className="text-ink-soft">Palavra gigante atrás do personagem (opcional)</span>
+      <input
+        className="mt-1 h-8 w-full rounded-control border border-line bg-base px-2 text-xs uppercase tracking-wide text-ink placeholder:normal-case placeholder:tracking-normal placeholder:text-faint"
+        value={value}
+        disabled={disabled}
+        maxLength={24}
+        onChange={(event) => onChange(event.target.value)}
+        placeholder="Ex.: ASTA — vazio usa a palavra forte da fala de impacto"
+      />
+    </label>
+  );
+}
+
+/** Mensagens do resultado que são informação (o que foi feito), não alerta. */
+function isInfoNote(message: string): boolean {
+  return /^(Personagem recortado por IA|Letra\/fala afastada do rosto|Câmera lenta retirada)/.test(message);
 }

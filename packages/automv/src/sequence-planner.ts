@@ -137,7 +137,7 @@ export function planSequence<TCandidate extends SequencePlanCandidate, TSlot>(
         .slice(0, branchLimit);
       const rankNearest = (items: TCandidate[]) => {
         if (options.mode !== 'narrative' || !state.last) return rank(items);
-        for (const maxDistanceS of [2, 5, 10, 20, Number.POSITIVE_INFINITY]) {
+        for (const maxDistanceS of [2, 5, 10, 20, 45, 90, 180, Number.POSITIVE_INFINITY]) {
           const nearby = items.filter((candidate) => {
             const progress = state.progress.get(candidate.assetId);
             return !progress || Math.abs(candidate.sourceStartS - progress.sourceEndS) <= maxDistanceS;

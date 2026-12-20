@@ -235,7 +235,8 @@ describe('Modo Livre (Diretor Autônomo Unificado) & Torneio Multi-Candidato', (
     const lyricClips = out.clips.filter((c) => c.trackId === textTrack.id && /letra da música|palavra da letra/i.test(c.reason ?? ''));
     const speechCaptions = out.clips.filter((c) => c.trackId === textTrack.id && /legenda da fala/i.test(c.reason ?? ''));
     const distinctLyricFonts = new Set(lyricClips.map((c) => c.text?.font));
-    const hasVideoBlendOrHollow = lyricClips.some((c) => c.blendMode !== 'normal' || c.text?.fillStyle === 'hollow');
+    // letra integrada ao vídeo: mesclada (fundo escuro), vazada (neon) ou passando atrás do personagem recortado
+    const hasVideoBlendOrHollow = lyricClips.some((c) => c.blendMode !== 'normal' || c.text?.fillStyle === 'hollow' || c.text?.behindCutout === true);
     const v2Track = out.tracks.find((t) => t.kind === 'video' && t.name === 'V2') ?? out.tracks.filter((t) => t.kind === 'video')[0]!;
     const v2Cutouts = out.clips.filter((c) => c.trackId === v2Track.id);
     const sfxClips = out.clips.filter((c) => c.trackId === sfxTrack.id);

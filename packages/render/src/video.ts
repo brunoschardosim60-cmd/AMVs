@@ -204,7 +204,8 @@ export function encodingArgs(enc: VideoEncoding, fps: Rational): string[] {
     ...(rate === 'bitrate' ? rateArgs : ['-crf', String(crf)]),
     '-pix_fmt', 'yuv420p', ...(enc.codec === 'h264' ? ['-profile:v', 'high'] : (enc.container ?? 'mp4') === 'mp4' ? ['-tag:v', 'hvc1'] : []),
     '-g', g,
-    ...(enc.codec === 'h265' ? ['-x265-params', 'log-level=error'] : []),
+    // aq-mode 3 dá mais bits às áreas escuras e degradês: anime escuro sem "faixas" (banding)
+    ...(enc.codec === 'h265' ? ['-x265-params', 'log-level=error:aq-mode=3'] : ['-x264-params', 'aq-mode=3']),
   ];
 }
 
@@ -279,12 +280,12 @@ function whipOffsetExpr(layer: Layer, windowStartUs: number, scale: number, widt
     : `${-direction}*${distance}*(1-${progress})`;
 }
 
-function zoomThroughExpr(layer: Layer, windowStartUs: number): string | null {
+function zoomThroughExpr(layer: Layer, windowStartUs: number, timeVar = 'it'): string | null {
   const transition = layer.transition;
   if (!transition || transition.transition !== 'zoom_through' || transition.durationUs <= 0) return null;
   const durationS = transition.durationUs / 1e6;
   const phaseStartS = (windowStartUs - layer.transitionStartUs) / 1e6;
-  const progress = curveExpr(`(it+${n(phaseStartS)})/${n(durationS)}`, 'ease-in-out');
+  const progress = curveExpr(`(${timeVar}+${n(phaseStartS)})/${n(durationS)}`, 'ease-in-out');
   const intensity = Math.min(1, Math.max(0.15, transitionNumber(transition, 'intensity', 0.55)));
   return layer.underlay
     ? `(1+${n(intensity * 0.75)}*(${progress})*(${progress}))`
@@ -378,6 +379,8 @@ export function windowArgs(o: WindowInput): WindowJob {
     const chain: string[] = [];
     let srcW = W;
     let srcH = H;
+    /** Zoom por keyframes já aplicado com subpixel (perspective); não reaplica com scale por quadro. */
+    let smoothScaleKeyframes: string | null = null;
 
     let textBaked = false;
     if (c.text) {
@@ -440,8 +443,15 @@ export function windowArgs(o: WindowInput): WindowJob {
         );
         chain.push(`[${inputIdx}:v:0]setpts=(PTS-STARTPTS)/${n(c.speed)}`);
       }
-      const useSmoothBlend = src.kind === 'video' && (c.speed <= 0.82 || hasSpeedCurve(c)) && o.enc.quality >= 1 && chainLen <= 3.5;
-      chain.push(useSmoothBlend ? `minterpolate=fps=${FPS}:mi_mode=blend` : `fps=${FPS}:round=near`);
+      // Câmera lenta: interpolação por movimento (mci) em vez de mistura de quadros. A mistura
+      // deixava o golpe com "imagem dupla"; a interpolação mantém o traço do anime inteiro e a
+      // detecção de troca de cena (scd) impede que dois planos diferentes sejam fundidos.
+      const useSmoothBlend = src.kind === 'video' && (c.speed <= 0.82 || hasSpeedCurve(c)) && chainLen <= 3.5;
+      chain.push(useSmoothBlend
+        ? (o.enc.quality >= 1
+          ? `minterpolate=fps=${FPS}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1:scd=fdiff`
+          : `minterpolate=fps=${FPS}:mi_mode=blend`)
+        : `fps=${FPS}:round=near`);
       // recorte
       const cr = tr.crop;
       const cw = srcW * (1 - cr.left - cr.right);
@@ -457,10 +467,31 @@ export function windowArgs(o: WindowInput): WindowJob {
       const LW = even(cw * fit * effectiveScale * kx);
       const LH = even(ch * fit * effectiveScale * kx);
       chain.push(`scale=${LW}:${LH}:flags=lanczos`, 'setsar=1');
-      const baseZ = zoomExpr(c, `it+${n(Ls)}`);
-      const zt = zoomThroughExpr(layer, w.startUs);
-      const z = baseZ && zt ? `(${baseZ})*(${zt})` : baseZ ?? zt;
-      if (z) chain.push(`zoompan=z='${z}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=${LW}x${LH}:fps=${FPS}`);
+      // Zoom suave com precisão de subpixel: o zoompan (e o scale por quadro) arredonda o recorte
+      // para pixels inteiros a cada quadro e o zoom lento "treme" (medido: ~0,7 px de solavanco por
+      // quadro contra 0,04 px aqui). O perspective interpola a posição exata de cada quadro.
+      const localT = `in*${fps.den}/${fps.num}`;
+      const baseZ = zoomExpr(c, `${localT}+${n(Ls)}`);
+      const zt = zoomThroughExpr(layer, w.startUs, localT);
+      const kfFrames = c.keyframes['transform.scale'];
+      const kfBase = Math.max(tr.scale, shakeOverscan);
+      const kfZoomInOnly = !!kfFrames?.length && kfFrames.every((frame) => frame.value >= kfBase * 0.999) && tr.scale >= kfBase * 0.999;
+      const coversFrame = LW >= W - 2 && LH >= H - 2;
+      const noRotation = !tr.rotation && !c.keyframes['transform.rotation']?.length;
+      if (kfZoomInOnly && coversFrame && noRotation) {
+        smoothScaleKeyframes = `(${keyframeExpr(kfFrames, tr.scale, `${localT}+${n(Ls)}`)})/${n(kfBase)}`;
+      }
+      const zoomParts = [baseZ, zt, smoothScaleKeyframes].filter((part): part is string => !!part);
+      if (zoomParts.length) {
+        const z = zoomParts.map((part) => `(${part})`).join('*');
+        const half = (axis: 'W' | 'H') => `${axis}/2/max(1,${z})`;
+        const lo = (axis: 'W' | 'H') => `${axis}/2-${half(axis)}`;
+        const hi = (axis: 'W' | 'H') => `${axis}/2+${half(axis)}`;
+        chain.push(
+          `perspective=x0='${lo('W')}':y0='${lo('H')}':x1='${hi('W')}':y1='${lo('H')}':x2='${lo('W')}':y2='${hi('H')}':x3='${hi('W')}':y3='${hi('H')}'`
+            + `:interpolation=${o.enc.quality >= 2 ? 'cubic' : 'linear'}:eval=frame`,
+        );
+      }
       const lutPath = o.colorLutPath?.(c);
       if (lutPath) {
         const escapedPath = lutPath.replace(/\\/g, '/').replace(/:/g, '\\:').replace(/'/g, "\\'");
@@ -475,6 +506,24 @@ export function windowArgs(o: WindowInput): WindowJob {
       if (blur > 0) chain.push(`gblur=sigma=${n(blur * kx, 3)}`);
       const rgb = Math.round(sum(c, 'rgb_split', 'amount') * kx);
       if (rgb > 0) chain.push('format=gbrap', `rgbashift=rh=${-rgb}:bh=${rgb}`);
+      // Brilho (bloom): as partes claras ganham halo de luz. O halo é feito em 1/4 da resolução
+      // (desfoque largo custa caro em 1080p) e somado por "tela" na imagem — no preview, o mesmo
+      // limiar/raio/força (player.ts). A camada do halo não tem alfa: o recorte em V2 continua recortado.
+      const bloomFx = c.effects.filter((f) => f.enabled && f.effect === 'bloom' && param(f, 'strength') > 0);
+      if (bloomFx.length) {
+        const top = bloomFx.reduce((a, b) => (param(b, 'strength') > param(a, 'strength') ? b : a));
+        const strength = Math.min(1, param(top, 'strength'));
+        const thr = Math.round(Math.max(0.3, Math.min(0.95, param(top, 'threshold'))) * 255);
+        const sigma = Math.max(0.5, (param(top, 'radius') * kx) / 4);
+        const qw = Math.max(2, even(LW / 4));
+        const qh = Math.max(2, even(LH / 4));
+        const curve = `clip((val-${thr})*255/${255 - thr},0,255)`;
+        chain.push(
+          `format=gbrap,split[${lbl}ba][${lbl}bb];`
+          + `[${lbl}bb]scale=${qw}:${qh}:flags=bilinear,lutrgb=r='${curve}':g='${curve}':b='${curve}':a=0,gblur=sigma=${n(sigma, 3)},scale=${LW}:${LH}:flags=bilinear[${lbl}bc];`
+          + `[${lbl}ba][${lbl}bc]blend=all_mode=screen:all_opacity=${n(strength, 3)}`,
+        );
+      }
       const vig = Math.max(
         0,
         ...c.effects.filter((f) => f.enabled && f.effect === 'color').map((f) => param(f, 'vignette')),
@@ -506,7 +555,7 @@ export function windowArgs(o: WindowInput): WindowJob {
         : n((tr.rotation * Math.PI) / 180, 6);
       chain.push(`rotate=a='${angle}':ow=rotw(${maxAngle}):oh=roth(${maxAngle}):c=none`);
     }
-    const scaleFrames = c.text ? undefined : c.keyframes['transform.scale'];
+    const scaleFrames = c.text || smoothScaleKeyframes ? undefined : c.keyframes['transform.scale'];
     if (scaleFrames?.length) {
       const scale = keyframeExpr(scaleFrames, tr.scale, `n*${fps.den}/${fps.num}+${n(Ls)}`);
       const baseScaleRef = c.text ? tr.scale : Math.max(tr.scale, Math.max(0, ...c.effects.filter((f) => f.enabled && f.effect === 'shake').map((f) => param(f, 'intensity'))) > 0 ? 1 + Math.min(0.14, (Math.max(0, ...c.effects.filter((f) => f.enabled && f.effect === 'shake').map((f) => param(f, 'intensity'))) * 2.2) / Math.max(1, Math.min(P.width, P.height))) : 1);

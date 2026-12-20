@@ -66,6 +66,18 @@ export function createBrowserPlatform(): Platform {
     reveal: async () => undefined,
     openFile: async () => undefined,
     secrets: { get: async (k) => secrets.get(k) ?? null, set: async (k, v) => void secrets.set(k, v), delete: async (k) => void secrets.delete(k) },
+    // analisador real quando a ponte sobe com AMV_ANALYZER=1 (recorte IS-Net Anime etc.)
+    analyzer: {
+      start: async () => {
+        const info = (await (await fetch(`${BRIDGE}/analyzer-info`)).json()) as { available: boolean; token?: string };
+        if (!info.available || !info.token) throw new Error('analisador local não iniciado (suba a ponte com AMV_ANALYZER=1)');
+        return { baseUrl: `${BRIDGE}/analyzer`, token: info.token };
+      },
+      transcribe: async () => {
+        throw new Error('transcrição não está ligada no harness');
+      },
+      stop: async () => undefined,
+    },
     http: async (url, init) => {
       const r = await fetch(url, { method: init.method, headers: init.headers, body: init.method === 'GET' ? undefined : init.body, signal: init.signal });
       return { ok: r.ok, status: r.status, text: () => r.text() };

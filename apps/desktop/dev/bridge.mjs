@@ -9,6 +9,23 @@ import { dirname } from 'node:path';
 const PORT = Number(process.env.BRIDGE_PORT ?? 1421);
 const MIME = { mp4: 'video/mp4', mkv: 'video/x-matroska', webm: 'video/webm', mp3: 'audio/mpeg', wav: 'audio/wav', flac: 'audio/flac', png: 'image/png', jpg: 'image/jpeg' };
 
+// Analisador Python opcional (AMV_ANALYZER=1): recorte IS-Net Anime e transcrição reais no harness.
+// O navegador fala com ele através da ponte (/analyzer/...), sem problema de CORS.
+let analyzer = null;
+if (process.env.AMV_ANALYZER === '1') {
+  const py = spawn(process.env.AMV_PYTHON ?? 'python3', ['-m', 'amv_analyzer'], { cwd: new URL('../../../services/analyzer/', import.meta.url).pathname });
+  py.stdout.on('data', (d) => {
+    for (const line of String(d).split('\n')) {
+      try {
+        const j = JSON.parse(line);
+        if (j.event === 'ready') analyzer = { port: j.port, token: j.token };
+      } catch {}
+    }
+  });
+  py.stderr.on('data', (d) => process.stderr.write(`[analisador] ${d}`));
+  process.on('exit', () => py.kill());
+}
+
 const runProcess = (tool, args) =>
   new Promise((resolve) => {
     const p = spawn(tool, args);
@@ -80,6 +97,17 @@ createServer(async (req, res) => {
         return { i: k + 1, characters: [sum % 2 ? 'Guerreiro laranja' : 'Vilão roxo'], fight: (sum % 5) !== 0, note: 'cena de teste' };
       });
       return res.writeHead(200, { ...cors, 'content-type': 'application/json' }).end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(out) } }], usage: { prompt_tokens: 50 * imgs.length, completion_tokens: 15 * imgs.length } }));
+    }
+    if (url.pathname === '/analyzer-info') {
+      return res.writeHead(200, { ...cors, 'content-type': 'application/json' }).end(JSON.stringify(analyzer ? { available: true, token: analyzer.token } : { available: false }));
+    }
+    if (url.pathname.startsWith('/analyzer/') && analyzer) {
+      let body = '';
+      for await (const c of req) body += c;
+      const target = `http://127.0.0.1:${analyzer.port}${url.pathname.slice('/analyzer'.length)}${url.search}`;
+      const r = await fetch(target, { method: req.method, headers: { 'content-type': req.headers['content-type'] ?? 'application/json', authorization: req.headers.authorization ?? '' }, body: req.method === 'GET' || req.method === 'HEAD' ? undefined : body });
+      const text = await r.text();
+      return res.writeHead(r.status, { ...cors, 'content-type': r.headers.get('content-type') ?? 'application/json' }).end(text);
     }
     if (url.pathname === '/fake-llm/calls') return res.writeHead(200, { ...cors, 'content-type': 'application/json' }).end(JSON.stringify({ calls: globalThis.__fakeCalls ?? 0 }));
     if (url.pathname === '/file') {

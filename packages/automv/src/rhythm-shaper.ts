@@ -51,25 +51,28 @@ type Tier = 'low' | 'mid' | 'high';
 type BarPattern = number[]; // em batidas, soma = 4
 
 // Bibliotecas de compasso por estilo e densidade. Índice 3 de cada frase é o "fill".
+// Edições de referência (TikTok/AMV de luta) alternam RAJADAS de cortes de 1 batida (às vezes
+// meia) com um plano segurado de 2 batidas, onde entra o impacto/câmera lenta. Um compasso todo
+// de 2+2 no refrão parecia "vídeo de episódio"; por isso o refrão alto mistura rajada e respiro.
 const PATTERNS: Partial<Record<StyleId, Record<Tier, { open: BarPattern[]; body: BarPattern[]; fill: BarPattern[] }>>> = {
   hype: {
     high: {
-      open: [[2, 1, 1], [2, 2]],
-      body: [[2, 2], [1, 1, 2], [2, 1, 1], [1, 2, 1]],
-      fill: [[1, 1, 1, 1], [1, 1, 0.5, 0.5, 0.5, 0.5], [2, 0.5, 0.5, 0.5, 0.5]],
+      open: [[1, 1, 2], [2, 1, 1]],
+      body: [[1, 1, 1, 1], [1, 1, 2], [2, 1, 1], [1, 1, 1, 1], [1, 2, 1]],
+      fill: [[1, 1, 0.5, 0.5, 0.5, 0.5], [0.5, 0.5, 0.5, 0.5, 1, 1], [1, 1, 1, 1]],
     },
     mid: {
       open: [[4], [2, 2]],
-      body: [[4], [2, 2], [2, 2]],
-      fill: [[2, 1, 1], [2, 2]],
+      body: [[2, 2], [2, 1, 1], [4]],
+      fill: [[1, 1, 1, 1], [2, 1, 1]],
     },
     low: { open: [[4]], body: [[4]], fill: [[4], [2, 2]] },
   },
   rapido: {
     high: {
-      open: [[2, 1, 1], [1, 1, 2]],
-      body: [[1, 1, 2], [2, 1, 1], [1, 2, 1], [1, 0.5, 0.5, 2]],
-      fill: [[1, 1, 0.5, 0.5, 0.5, 0.5], [1, 1, 1, 1], [0.5, 0.5, 0.5, 0.5, 1, 1]],
+      open: [[1, 1, 2], [2, 1, 1]],
+      body: [[1, 1, 1, 1], [1, 0.5, 0.5, 1, 1], [1, 1, 2], [0.5, 0.5, 1, 1, 1], [2, 1, 1]],
+      fill: [[1, 1, 0.5, 0.5, 0.5, 0.5], [0.5, 0.5, 0.5, 0.5, 1, 1], [1, 1, 1, 1]],
     },
     mid: {
       open: [[2, 2], [4]],
@@ -80,13 +83,20 @@ const PATTERNS: Partial<Record<StyleId, Record<Tier, { open: BarPattern[]; body:
   },
   superacao: {
     high: {
-      open: [[4], [2, 2]],
-      body: [[2, 2], [2, 1, 1], [4]],
-      fill: [[1, 1, 1, 1], [2, 1, 1]],
+      open: [[2, 2], [2, 1, 1]],
+      body: [[2, 1, 1], [1, 1, 2], [2, 2], [1, 1, 1, 1]],
+      fill: [[1, 1, 1, 1], [1, 1, 0.5, 0.5, 0.5, 0.5]],
     },
     mid: { open: [[4]], body: [[4], [2, 2]], fill: [[2, 2], [2, 1, 1]] },
     low: { open: [[4]], body: [[4]], fill: [[4]] },
   },
+};
+
+/** Compasso logo depois do drop: a rajada que "explode" (1 batida por corte, fecha segurando). */
+const POST_DROP_BURST: Partial<Record<StyleId, BarPattern>> = {
+  hype: [1, 1, 1, 1],
+  rapido: [1, 1, 1, 1],
+  superacao: [1, 1, 2],
 };
 
 function rng(seed: number) {
@@ -171,17 +181,25 @@ export function shapeCutRhythm<T extends RhythmSlot>(slots: T[], ctx: RhythmCont
     const next = downs[k + 1] ?? d + period * 4;
     if (next <= 0 || d >= ctx.durationS) continue;
     const mid = (d + next) / 2;
-    const tier = tierFor(ctx.energyAt(mid));
+    // A parte da música manda mais que o volume: música moderna é comprimida (energia alta o tempo
+    // todo) e a rajada valia até no verso. Verso/pré-refrão: no máximo "médio"; intro/ponte/final
+    // respiram; refrão e drop ficam com a rajada.
+    const section = (slots.find((sl) => mid >= sl.startS - 1e-6 && mid < sl.endS - 1e-6) ?? slots.find((sl) => sl.startS >= mid))?.section ?? '';
+    let tier = tierFor(ctx.energyAt(mid));
+    if (/verso|pr[ée]-refr/i.test(section) && tier === 'high') tier = 'mid';
+    if (/intro|ponte|final/i.test(section)) tier = tier === 'high' ? 'mid' : 'low';
     const inPhrase = barIndexInPhrase(k);
     const isDropBar = ctx.dropS !== null && Math.abs(d - ctx.dropS) < period * 0.3;
     const preDrop = ctx.dropS !== null && next <= ctx.dropS + period * 0.3 && ctx.dropS - next < period * 0.5;
     const ending = d >= ctx.durationS * 0.9;
+    const postDrop = ctx.dropS !== null && d > ctx.dropS + period * 0.3 && d - ctx.dropS < period * 4.3 && tier !== 'low';
     const set = lib[tier];
     let pattern: BarPattern;
     if (ending) pattern = [4];
     // drop: golpe curto no tempo 1 (o impacto precisa caber no plano), depois segura
     else if (isDropBar) pattern = tier === 'low' ? [4] : [1, 1, 2];
     else if (preDrop) pattern = lib.high.fill[Math.min(1, lib.high.fill.length - 1)]!; // a subida acelera até o drop
+    else if (postDrop && POST_DROP_BURST[ctx.style]) pattern = POST_DROP_BURST[ctx.style]!;
     else if (inPhrase === 0) pattern = pick(set.open);
     else if (inPhrase === 3) pattern = pick(set.fill);
     else pattern = pick(set.body);
@@ -190,7 +208,8 @@ export function shapeCutRhythm<T extends RhythmSlot>(slots: T[], ctx: RhythmCont
       else acc.push(v);
       return acc;
     }, []);
-    barPlan.set(k, isDropBar ? 'drop' : preDrop ? 'aceleração para o drop' : inPhrase === 3 ? 'virada de frase' : inPhrase === 0 ? 'abertura de frase' : 'frase');
+    const burst = pattern.length >= 4 && pattern.every((v) => v <= 1);
+    barPlan.set(k, isDropBar ? 'drop' : preDrop ? 'aceleração para o drop' : postDrop ? 'rajada depois do drop' : burst ? 'rajada' : inPhrase === 3 ? 'virada de frase' : inPhrase === 0 ? 'abertura de frase' : 'frase');
     const b0 = nearestBeatIdx(d);
     let acc = 0;
     for (const v of pattern) {

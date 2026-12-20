@@ -192,7 +192,7 @@ export const STYLES: StyleDef[] = [
     id: 'discurso',
     editorialIntent: 'speech',
     label: 'Discurso motivacional',
-    description: 'As falas dos personagens contam a história, com a música baixa por baixo e legenda em pedaços. Preto e branco.',
+    description: 'As falas dos personagens contam a história, com a música baixa por baixo e legenda em pedaços. Cor de cinema, com preto e branco só nos momentos de lembrança.',
     beatsPerCut: [8, 8, 4],
     rhythmPattern: [1.25, 1, 1.25, 0.75],
     pauseHold: 1.8,

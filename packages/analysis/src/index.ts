@@ -10,3 +10,4 @@ export * from './local-vision.js';
 export * from './creative-cache.js';
 export * from './music-understanding.js';
 export * from './visual-understanding.js';
+export * from './hardsubs.js';

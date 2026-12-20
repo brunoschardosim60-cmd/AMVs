@@ -27,3 +27,5 @@ export * from './editing-decision-engine.js';
 export * from './global-quality-review.js';
 export * from './creative-intelligence.js';
 export * from './rhythm-shaper.js';
+export * from './final-polish.js';
+export * from './story-arc.js';

@@ -10,7 +10,8 @@ import { narrativeAt, narrativeRoleLabel, planNarrative, type NarrativeBeat } fr
 import { buildMusicMap } from './music-map.js';
 import { scoreSceneCandidate, type SceneScoreBreakdown } from './scoring.js';
 import { chooseSceneTransition } from './transitions.js';
-import { planSequence, type SequencePlanCandidate } from './sequence-planner.js';
+import { planSequence, type SequencePlanCandidate, type SequencePlannerOptions } from './sequence-planner.js';
+import { planStoryArc } from './story-arc.js';
 import type { OrganizationMode } from './sequence-planner.js';
 export type { OrganizationMode } from './sequence-planner.js';
 import { editorialStyle, recommendStyle, styleDef, type EditorialDirection, type StyleDef, type StyleId } from './styles.js';
@@ -25,7 +26,9 @@ import { layoutLyrics } from './lyrics-layout.js';
 import { reliableBeatGrid } from './beat-confidence.js';
 import { shapeCutRhythm, shapesRhythm } from './rhythm-shaper.js';
 import { refineImpactEffects } from './impact-effects.js';
+import { polishGeneratedAssembly, type FinalReviewReport } from './final-polish.js';
 import {
+  bestMusicWindows,
   buildSmartDuckingKeyframes,
   chooseMusicRange,
   scoreClimaxMoment,
@@ -141,6 +144,16 @@ export interface GenerateOptions {
   /** Coloca o personagem destacado em V2 no drop com a letra passando atrás dele (Depth Text). */
   depthCutoutOnDrop?: boolean;
   /** Modo Livre (Diretor Autônomo): unifica automaticamente ritmo, tipografia dinâmica por seção, falas, recortes V2, efeitos e sons. */
+  /**
+   * Palavra gigante atrás do personagem no drop (ex.: nome do personagem). Sem ela, usa a palavra
+   * forte da fala de impacto; sem fala de impacto, não coloca título.
+   */
+  titleText?: string;
+  /**
+   * Clima escolhido pelo usuário no modo automático (Luta, Superação, Emocional, Rápido). O diretor
+   * continua escolhendo trecho, ritmo, falas e efeitos, mas não troca a intenção pedida.
+   */
+  lockedStyle?: StyleId;
   autonomous?: boolean;
   /** Adapta tipografia e sonorização dinamicamente por seção musical (ligado automaticamente no Modo Livre). */
   dynamicTypography?: boolean;
@@ -156,6 +169,8 @@ export interface GenerateOptions {
 
 export interface GenerateResult {
   commands: Command[];
+  /** Revisão final do diretor (cor, legenda gravada, legendas, ritmo): o que foi conferido e corrigido. */
+  finalReview?: FinalReviewReport;
   summary: { clips: number; cuts: number; speech: string | null; musicRange: [number, number]; drop: number | null; focus: 'fight' | 'mix'; fights: string[]; voices: number; hitsSynced: number; speedRamps: number; sfx: number; direction: NarrativeBeat[] };
   warnings: string[];
 }
@@ -174,6 +189,8 @@ interface Slot {
 }
 
 const S = 1_000_000;
+/** Motivo dos destaques "cor só no personagem": o recorte real aplica o fundo P&B no V1 embaixo. */
+export const COLOR_POP_REASON = 'Destaque do personagem: cor só no personagem, fundo em preto e branco';
 const us = (s: number) => Math.round(s * S);
 
 function rng(seed: number) {
@@ -300,9 +317,20 @@ export function makeSlots(m: MusicAnalysis, range: [number, number], style: Styl
   let cur = a;
   while (cur < b - 0.05) {
     const e = energyAt(m, cur);
-    const lvl = e < 0.35 ? 0 : e < 0.7 ? 1 : 2;
+    // Ritmo pela PARTE da música, não só pelo volume: música moderna é comprimida (energia ~0,9
+    // o tempo todo) e cortava em toda batida do começo ao fim. Verso respira, refrão/drop acelera,
+    // intro/ponte/final seguram o plano.
+    const energyLvl = e < 0.35 ? 0 : e < 0.7 ? 1 : 2;
+    const sectionLabel = sectionAt(m, cur)?.label;
+    const sectionLvl = sectionLabel === 'refrão' || sectionLabel === 'drop' ? 2
+      : sectionLabel === 'verso' || sectionLabel === 'pré-refrão' ? 1
+        : sectionLabel === 'intro' || sectionLabel === 'ponte' || sectionLabel === 'final' ? 0
+          : energyLvl;
+    const lvl = e < 0.35 ? 0 : Math.min(energyLvl, sectionLvl);
     const rhythmVariation = m.events ? (style.rhythmPattern[slotNumber % style.rhythmPattern.length] ?? 1) : 1;
     let cadence = style.beatsPerCut[lvl]! * speedUp * rhythmVariation;
+    // AMV longo (música inteira): verso e calmaria precisam respirar para o refrão/drop explodir
+    if (b - a >= 75 && lvl <= 1) cadence = Math.max(cadence, (lvl === 0 ? 4 : 2) * rhythmVariation);
     if (!confidentRhythm) cadence = Math.max(2, cadence);
     const timelineS = cur - a;
     const activeGrowth = musicMap.events.find((event) =>
@@ -516,14 +544,13 @@ const visionOf = (ep: EpisodeInput, shot: Shot): ShotVision | undefined =>
  * quando ambas aparecem no mesmo AMV (posição, cor, fonte e estilo distintos).
  */
 function resolveSpeechPreset(
-  lyricStyle: LyricTypographyStyle | undefined,
-  hasLyrics: boolean,
+  _lyricStyle: LyricTypographyStyle | undefined,
+  _hasLyrics: boolean,
 ): LyricTypographyStyle | 'dialogue-dramatic' {
-  if (hasLyrics) {
-    const chosenLyric = lyricStyle ?? 'lyrics-cinematic';
-    return chosenLyric === 'anime-dialogue' ? 'anime-impact' : 'anime-dialogue';
-  }
-  return lyricStyle && lyricStyle !== 'lyrics-cinematic' ? lyricStyle : 'dialogue-dramatic';
+  // Fala é sempre legenda limpa no terço inferior: a letra da música tem o próprio estilo
+  // (e lugar) na tela. Usar o estilo da letra na fala jogava frases enormes vazadas no meio
+  // do rosto do personagem.
+  return 'anime-dialogue';
 }
 
 /** IA visual só pesa quando declara confiança; o sinal local continua sendo a base. */
@@ -604,6 +631,32 @@ export function chooseSequences(eps: EpisodeInput[], neededS: number, o: { seque
     }
   }
   return pool.sort((a, b) => a.ep.assetId.localeCompare(b.ep.assetId) || a.seq.startS - b.seq.startS);
+}
+
+/**
+ * Abertura/encerramento (créditos) de um episódio completo: um trecho de ~1 min ou mais SEM fala
+ * (nem legenda gravada) nos 30% iniciais ou finais. Blips de voz < 1 s (canto, respiração) não
+ * quebram o trecho. É o que separa "cena calma" de "música de encerramento com nomes da equipe".
+ */
+export function likelyCreditsSpans(analysis: EpisodeAnalysis): { startS: number; endS: number }[] {
+  const D = analysis.durationS;
+  if (!(D >= 900)) return [];
+  const talk = [
+    ...analysis.speech.map((sp) => ({ a: sp.startS, b: sp.endS })),
+    ...(analysis.burnedSubtitles?.intervals ?? []).map((iv) => ({ a: iv.startS, b: iv.endS })),
+  ].filter((t) => t.b - t.a >= 1).sort((x, y) => x.a - y.a);
+  const spans: { startS: number; endS: number }[] = [];
+  let cursor = 0;
+  const consider = (g0: number, g1: number) => {
+    if (g1 - g0 < 55) return;
+    if (g1 <= D * 0.3 + 1 || g0 >= D * 0.7 - 1) spans.push({ startS: Math.max(0, g0 + 0.5), endS: Math.min(D, g1 - 0.5) });
+  };
+  for (const t of talk) {
+    if (t.a > cursor) consider(cursor, t.a);
+    cursor = Math.max(cursor, t.b);
+  }
+  consider(cursor, D);
+  return spans;
 }
 
 /** Define de onde saem as cenas (lutas escolhidas ou tudo) e o perfil de intensidade delas. */
@@ -783,13 +836,23 @@ function beatPunchCurve(durationUs: number, baseScale: number, strength: number)
 }
 
 function fx(effect: string, params: Record<string, number>): EffectInstance {
-  return { id: newId('fx'), effect, enabled: true, params };
+  // cor/vinheta automáticas levam o prefixo `look-`: ao gerar outra versão não são herdadas como se
+  // fossem ajuste manual (antes a cor ia se acumulando versão após versão)
+  const automaticLook = effect === 'color' || effect === 'vignette';
+  return { id: automaticLook ? `look-auto-${newId('fx')}` : newId('fx'), effect, enabled: true, params };
+}
+
+/** Cor automática do estilo: marcada como `look-` para nunca ser confundida com ajuste manual. */
+function gradeLook(effect: string, params: Record<string, number>): EffectInstance {
+  return { id: `look-grade-${newId('fx')}`, effect, enabled: true, params };
 }
 
 function gradeFx(grade: StyleDef['grade']): EffectInstance[] {
-  if (grade === 'bw') return [fx('color', { brightness: 0, contrast: 1.15, saturation: 0 })];
-  if (grade === 'warm') return [fx('color', { brightness: 0.02, contrast: 1.08, saturation: 1.15 }), fx('vignette', { strength: 0.35 })];
-  if (grade === 'punchy') return [fx('color', { brightness: 0, contrast: 1.12, saturation: 1.25 })];
+  // 'bw' deixou de ser a cor do AMV inteiro: o preto e branco agora é só acento em 1–2
+  // momentos escolhidos na revisão final (pausa antes do drop, lembrança, destaque do personagem).
+  if (grade === 'bw') return [gradeLook('color', { brightness: 0, contrast: 1.1, saturation: 0.9, temperature: -6, highlights: 0.02 }), gradeLook('vignette', { strength: 0.22 })];
+  if (grade === 'warm') return [gradeLook('color', { brightness: 0.02, contrast: 1.08, saturation: 1.15 }), gradeLook('vignette', { strength: 0.35 })];
+  if (grade === 'punchy') return [gradeLook('color', { brightness: 0, contrast: 1.12, saturation: 1.25 })];
   return [];
 }
 
@@ -819,48 +882,79 @@ function buildProportionalWordTimings(
   });
 }
 
-const CONNECTOR_WORDS = new Set([
-  'a', 'o', 'e', 'é', 'de', 'do', 'da', 'dos', 'das', 'em', 'no', 'na', 'nos', 'nas',
-  'um', 'uma', 'por', 'pra', 'pro', 'com', 'sem', 'que', 'se', 'me', 'te', 'eu', 'tu',
-  'to', 'in', 'on', 'at', 'of', 'the', 'and', 'for', 'my', 'is', 'it',
-]);
-
-function isShortConnector(word: string): boolean {
-  const clean = word.replace(/[^\p{L}\p{N}]+/gu, '').toLowerCase();
-  return clean.length <= 2 || CONNECTOR_WORDS.has(clean);
+/**
+ * Sistema tipográfico do AMV: uma fonte de impacto (letra cinética, drop, refrão) e uma de frase
+ * (versos calmos), mais a Manrope das falas. No automático, a de impacto vem do estilo do AMV; se a
+ * pessoa escolheu um estilo de letra, ele vira a fonte de impacto.
+ */
+export function lyricTypeSystem(styleId: string, chosen: LyricTypographyStyle, autonomous: boolean): { display: LyricTypographyStyle; phrase: LyricTypographyStyle } {
+  const neutral = chosen === 'lyrics-cinematic' || chosen === 'anime-dialogue';
+  if (!autonomous && !neutral) return { display: chosen, phrase: 'lyrics-cinematic' };
+  const display: LyricTypographyStyle = styleId === 'superacao' ? 'anime-gold-epic' : styleId === 'emocional' ? 'anime-blend' : styleId === 'rapido' ? 'anime-neon' : 'anime-impact';
+  return { display, phrase: 'lyrics-cinematic' };
 }
 
-function splitKineticChunks(text: string, durS: number): string[] {
+/** Palavras que se apoiam na seguinte (artigo, preposição, possessivo, pronome átono, "que", "não"): nunca fecham um bloco. */
+const LEANS_FORWARD = new Set([
+  'a', 'o', 'as', 'os', 'um', 'uma', 'uns', 'umas', 'de', 'do', 'da', 'dos', 'das', 'em', 'no', 'na', 'nos', 'nas',
+  'ao', 'aos', 'à', 'às', 'pelo', 'pela', 'pelos', 'pelas', 'por', 'pra', 'pro', 'para', 'com', 'sem', 'até', 'num', 'numa',
+  'meu', 'minha', 'meus', 'minhas', 'teu', 'tua', 'seu', 'sua', 'seus', 'suas', 'nosso', 'nossa',
+  'me', 'te', 'se', 'lhe', 'que', 'não', 'nem', 'e', 'mas', 'ou', 'eu', 'tu',
+  'the', 'an', 'to', 'of', 'in', 'on', 'at', 'for', 'from', 'with', 'my', 'your', 'his', 'her', 'our', 'their', 'and', 'but', 'or', "i'm", 'i',
+]);
+
+function leansForward(word: string): boolean {
+  return LEANS_FORWARD.has(word.replace(/[^\p{L}\p{N}']+/gu, '').toLowerCase());
+}
+
+/**
+ * Divide um verso em blocos de leitura para a letra cinética, respeitando a frase: artigo,
+ * preposição e pronome vão junto da palavra seguinte ("O SEU NOME", "QUE NÃO SE QUEBRA"), nunca
+ * pendurados no fim de um bloco ("GRITO O"). Blocos de até 2 núcleos e ~14 letras; se o verso for
+ * rápido demais para isso, os blocos crescem para cada um ficar ~0,3 s na tela.
+ */
+export function splitKineticChunks(text: string, durS: number): string[] {
   const words = text.trim().split(/\s+/).filter(Boolean);
   if (words.length <= 1 || durS < 0.42) return words.length ? [words.join(' ')] : [];
-  const canDoSingleWords = words.length <= 4 && durS / words.length >= 0.34;
-  if (canDoSingleWords) {
-    // Une conectivos/artigos curtos com a palavra vizinha para leitura limpa e forte
-    const merged: string[] = [];
-    for (let i = 0; i < words.length; i++) {
-      const curr = words[i]!;
-      if (isShortConnector(curr) && i + 1 < words.length) {
-        merged.push(`${curr} ${words[i + 1]!}`);
-        i++;
-      } else if (isShortConnector(curr) && merged.length > 0) {
-        merged[merged.length - 1] = `${merged[merged.length - 1]!} ${curr}`;
-      } else {
-        merged.push(curr);
-      }
-    }
-    return merged;
+  const units: string[] = [];
+  let lead: string[] = [];
+  for (const w of words) {
+    if (leansForward(w)) { lead.push(w); continue; }
+    units.push([...lead, w].join(' '));
+    lead = [];
   }
-  const chunks: string[] = [];
-  for (let i = 0; i < words.length; i++) {
-    const w1 = words[i]!;
-    const w2 = words[i + 1];
-    if (w2 && (isShortConnector(w1) || isShortConnector(w2) || w1.length + w2.length <= 13)) {
-      chunks.push(`${w1} ${w2}`);
-      i++;
-    } else {
-      chunks.push(w1);
+  if (lead.length) {
+    if (units.length) units[units.length - 1] = `${units[units.length - 1]!} ${lead.join(' ')}`;
+    else units.push(lead.join(' '));
+  }
+  const pack = (maxChars: number, maxUnits: number): string[] => {
+    const out: string[] = [];
+    let cur: string[] = [];
+    for (const u of units) {
+      const next = [...cur, u].join(' ');
+      if (cur.length && (cur.length >= maxUnits || Array.from(next).length > maxChars)) {
+        out.push(cur.join(' '));
+        cur = [u];
+      } else cur.push(u);
+    }
+    if (cur.length) out.push(cur.join(' '));
+    return out;
+  };
+  let chunks = pack(14, 2);
+  // uma palavra curta sozinha ("ALL", "MESMO") pisca rápido demais: junta com o bloco vizinho
+  const len = (t: string) => Array.from(t).length;
+  for (let i = 0; i < chunks.length && chunks.length > 2; i++) {
+    const c = chunks[i]!;
+    if (c.includes(' ') || len(c) > 5) continue;
+    if (i > 0 && len(chunks[i - 1]!) + 1 + len(c) <= 17) {
+      chunks.splice(i - 1, 2, `${chunks[i - 1]!} ${c}`);
+      i--;
+    } else if (i + 1 < chunks.length && len(c) + 1 + len(chunks[i + 1]!) <= 17) {
+      chunks.splice(i, 2, `${c} ${chunks[i + 1]!}`);
     }
   }
+  if (durS / chunks.length < 0.3) chunks = pack(22, 3);
+  if (durS / chunks.length < 0.3) chunks = [words.join(' ')];
   return chunks;
 }
 
@@ -869,6 +963,8 @@ interface SceneTypographyPalette {
   highlight: string;
   brightness: number;
   focusY: number | null;
+  /** O trecho que a letra cobre é quase todo de personagem em quadro (rosto no centro). */
+  character?: boolean;
 }
 
 function parseHexRgb(hex: string): [number, number, number] | null {
@@ -959,28 +1055,9 @@ function textClip(
       uncertain: item.uncertain ?? (item.confidence != null && item.confidence < 0.78),
     }];
   });
-  const isLyrics = preset !== 'dialogue-dramatic' && preset !== 'anime-dialogue';
-  const isClimaxImpact = highlight || impact >= 0.75 || preset === 'anime-impact' || preset === 'anime-blend' || preset === 'anime-katana' || preset === 'anime-gold-epic';
   const isDialogue = preset === 'dialogue-dramatic' || preset === 'anime-dialogue';
-  const sizeMultiplier = 1 + (isClimaxImpact ? 0.35 : 0.25) * Math.max(0, Math.min(1, impact));
-  const presetBaseSize: Record<LyricTypographyStyle | 'dialogue-dramatic', number> = {
-    'lyrics-cinematic': 0.09,
-    'dialogue-dramatic': impact < 0.45 ? 0.052 : 0.058,
-    'anime-dialogue': 0.048,
-    'anime-blend': 0.118,
-    'anime-impact': 0.112,
-    'anime-katana': 0.112,
-    'anime-neon': 0.125,
-    'anime-manga': 0.09,
-    'anime-gold-epic': 0.11,
-  };
-  const baseSize = word ? (preset === 'anime-neon' ? 0.132 : 0.118) : presetBaseSize[preset];
-  const glowIntensity = !useEffects ? 0
-    : preset === 'anime-neon' ? 18
-      : preset === 'anime-gold-epic' ? 14
-        : preset === 'anime-katana' || preset === 'anime-impact' ? 12
-          : preset === 'anime-blend' ? 10
-            : isClimaxImpact ? Math.round(12 + 16 * Math.max(0, Math.min(1, impact))) : 0;
+  const isLyrics = !isDialogue;
+  const climax = highlight || impact >= 0.75;
   const transObj: Record<string, string> | undefined = typeof translation === 'string'
     ? { pt: translation }
     : (translation as Record<string, string> | null | undefined) ?? undefined;
@@ -991,120 +1068,29 @@ function textClip(
   const translationLanguage = translationEntry?.[0];
   const chosenTranslation = translationEntry?.[1];
   const displayText = chosenTranslation && chosenTranslation !== text ? chosenTranslation : text;
-  const uppercase = word || ['anime-blend', 'anime-impact', 'anime-katana', 'anime-neon', 'anime-manga', 'anime-gold-epic'].includes(preset);
-  let yRatio = word || preset === 'anime-blend' || preset === 'anime-impact' || preset === 'anime-gold-epic' ? 0
-    : preset === 'anime-katana' ? 0.04
-      : preset === 'anime-neon' ? 0.1
-        : preset === 'anime-manga' ? 0.22
-          : preset === 'anime-dialogue' ? 0.36
-            : isLyrics ? 0.2 : 0.34;
-  // Se o rosto do personagem estiver no terço superior-central, desce levemente a letra para não cobrir os olhos
+
+  // ------------------------------------------------------------------ sistema tipográfico
+  // Um visual coeso por preset (uma família, hierarquia clara, efeitos com parcimônia).
+  // Antes cada letra misturava vazado + degradê + serifa itálica na "palavra herói" +
+  // aberração cromática + extrusão ao mesmo tempo: parecia modelo de aplicativo, não edição.
+  const look = typographyLook(preset, { word, climax, useEffects, scenePalette });
+  const sceneAccent = useEffects && isLyrics ? scenePalette?.accent ?? null : null;
+  let yRatio = look.yRatio;
+  // A letra não passa por cima dos olhos: personagem no alto → letra no terço de baixo; personagem
+  // embaixo → letra no alto; close de rosto no meio do quadro → terço de baixo (o centro é o rosto).
   if (isLyrics && scenePalette?.focusY !== null && scenePalette?.focusY !== undefined && Math.abs(yRatio) < 0.08) {
-    if (scenePalette.focusY < 0.44) yRatio = 0.13;
-    else if (scenePalette.focusY > 0.62) yRatio = -0.09;
+    if (scenePalette.focusY > 0.62) yRatio = -0.2;
+    else if (scenePalette.character) yRatio = 0.26;
+    else if (scenePalette.focusY < 0.44) yRatio = 0.16;
   }
-  const sceneAccent = useEffects && isLyrics ? scenePalette?.accent : undefined;
-  const sceneHighlight = useEffects && isLyrics ? scenePalette?.highlight : undefined;
-
-  const color = preset === 'anime-blend' ? '#ffffff'
-    : preset === 'anime-neon' ? '#e0fbff'
-      : preset === 'anime-impact' || preset === 'anime-katana' ? '#fff6eb'
-        : preset === 'anime-gold-epic' ? '#fff7d1'
-          : preset === 'anime-dialogue' || preset === 'dialogue-dramatic' ? '#fef9c3'
-            : highlight ? '#fff0a6' : '#ffffff';
-  const outlineColor = preset === 'anime-neon' ? '#041019'
-    : preset === 'anime-impact' || preset === 'anime-katana' ? '#12070b'
-      : preset === 'anime-gold-epic' ? '#1a0e04'
-        : '#05070c';
-  // A cor dominante da cena vira só brilho/contorno externo (harmonia). Preencher a letra com
-  // ela deixava o texto da mesma cor do fundo (verde sobre verde) — ilegível.
-  const highlightColor = (preset === 'anime-neon' ? '#ff4d9d'
-    : preset === 'anime-impact' || preset === 'anime-katana' ? '#ff5364'
-      : preset === 'anime-manga' ? '#ffe047'
-        : highlight ? '#fff0a6' : '#ffd166');
-  void sceneHighlight;
-  const gradientStartColor = (preset === 'anime-neon' ? '#e0ffff'
-    : preset === 'anime-gold-epic' ? '#fff9d6'
-      : highlight ? '#fff8cc' : '#ffe259');
-  const gradientEndColor = (preset === 'anime-neon' ? '#38bdf8'
-    : preset === 'anime-gold-epic' ? '#f59e0b'
-      : highlight ? '#ffd166' : '#ff6b6b');
-  const glowColor = sceneAccent ?? (preset === 'anime-neon' ? '#00d4ff'
-    : preset === 'anime-impact' || preset === 'anime-katana' ? '#ff4d6d'
-      : preset === 'anime-gold-epic' ? '#f59e0b'
-        : preset === 'anime-blend' ? '#ffffff'
-          : highlight ? '#ffd166' : '#ff7a00');
-  const fillStyle: 'solid' | 'linear-gradient' | 'hollow' = useEffects && preset === 'anime-blend'
-    ? 'hollow'
-    : (preset === 'anime-neon' || preset === 'anime-gold-epic' || (isClimaxImpact && !word && preset !== 'anime-manga' && !isDialogue))
-      ? 'linear-gradient'
-      : 'solid';
-  const font = preset === 'anime-gold-epic'
-    ? 'Cinzel Variable'
-    : preset === 'anime-impact' || preset === 'anime-blend'
-      ? 'Russo One'
-      : preset === 'anime-katana'
-        ? 'Permanent Marker'
-        : preset === 'anime-neon'
-          ? 'Teko'
-          : preset === 'anime-manga'
-            ? 'Black Ops One'
-            : preset === 'dialogue-dramatic'
-              ? 'Playfair Display Variable'
-              : 'Montserrat Variable';
-  const proFxOn = useEffects && !isDialogue;
-  const outerOutlineColor = !proFxOn
-    ? (preset === 'anime-dialogue' ? '#38bdf8' : null)
-    : preset === 'anime-impact' || preset === 'anime-katana' ? (sceneAccent ?? '#ff3355')
-      : preset === 'anime-neon' ? (sceneAccent ?? '#00f0ff')
-        : preset === 'anime-manga' ? (sceneAccent ?? '#ffe047')
-          : preset === 'anime-gold-epic' ? '#fde68a'
-            : preset === 'anime-blend' ? (sceneAccent ?? '#ffffff')
-              : null;
-  const outerOutlineWidth = outerOutlineColor ? (preset === 'anime-dialogue' ? 0.8 : preset === 'anime-manga' ? 1.7 : 1.4) : 0;
-  const extrudeDepth = !proFxOn || fillStyle === 'hollow' ? 0
-    : preset === 'anime-manga' ? 5
-      : preset === 'anime-impact' || preset === 'anime-katana' ? 4
-        : preset === 'anime-gold-epic' ? 3
-          : word ? 2.5 : 0;
-  const extrudeColor = preset === 'anime-impact' || preset === 'anime-katana' ? '#1a050a' : preset === 'anime-gold-epic' ? '#241202' : '#000000';
-  const chromaticAberration = !proFxOn ? 0
-    : preset === 'anime-impact' || preset === 'anime-katana' ? (isClimaxImpact || word ? 3.5 : 2)
-      : preset === 'anime-neon' ? 2.6
-        : isClimaxImpact && word ? 2.2 : 0;
-  const sheen = proFxOn && (preset === 'anime-blend' || preset === 'anime-neon' || preset === 'anime-gold-epic' || preset === 'lyrics-cinematic');
-  const slashBanner = proFxOn && preset === 'anime-manga';
-  const italic = isDialogue;
-  const heroWord = proFxOn && (!word || text.trim().includes(' ')) && (
-    preset === 'anime-blend' || preset === 'anime-impact' || preset === 'anime-katana' || preset === 'anime-neon' || preset === 'anime-gold-epic' || preset === 'lyrics-cinematic'
-  );
-  const heroFont = preset === 'anime-blend' || preset === 'anime-gold-epic' || preset === 'lyrics-cinematic'
-    ? 'Playfair Display Variable'
-    : preset === 'anime-impact'
-      ? 'Permanent Marker'
-      : preset === 'anime-katana'
-        ? 'Russo One'
-        : preset === 'anime-neon'
-          ? 'Bungee'
-          : null;
-  const heroItalic = preset === 'anime-blend' || preset === 'anime-gold-epic' || preset === 'lyrics-cinematic';
-  const heroColor = preset === 'anime-blend'
-    ? '#ffffff'
-    : (preset === 'anime-impact' ? '#ff5c77' : preset === 'anime-katana' ? '#ffbe0b' : preset === 'anime-neon' ? '#ff4d9d' : preset === 'lyrics-cinematic' ? '#ffe066' : null);
-  const heroTiltDeg = preset === 'anime-impact' || preset === 'anime-katana' ? -3 : 0;
-  const blendMode: Clip['blendMode'] = !proFxOn
+  const blendMode: Clip['blendMode'] = !useEffects || isDialogue || look.fillStyle === 'hollow'
     ? 'normal'
-    // negativo só em fundo claro (vira letra escura legível); tela só em fundo escuro.
-    // Em tons médios os dois lavavam a letra.
-    : preset === 'anime-blend'
-      ? ((scenePalette?.brightness ?? 0.5) >= 0.62 ? 'difference' : 'normal')
-      : preset === 'anime-neon'
-        ? ((scenePalette?.brightness ?? 0.5) <= 0.3 ? 'screen' : 'normal')
-        : (preset === 'anime-impact' && word && isClimaxImpact && (scenePalette?.brightness ?? 0) >= 0.62)
-          ? 'difference'
-          : 'normal';
+    // "mesclado com o vídeo": tela só em fundo escuro (a letra acende); em fundo médio/claro fica normal
+    : preset === 'anime-blend' && (scenePalette?.brightness ?? 0.5) <= 0.28
+      ? 'screen'
+      : 'normal';
 
-  const renderedText = uppercase ? displayText.toUpperCase() : displayText;
+  const renderedText = look.uppercase ? displayText.toUpperCase() : displayText;
   const effectiveWordTimings = kineticSpeechWords && !word && wordTimings.length === 0
     ? buildProportionalWordTimings(renderedText, durUs, 'estimated')
     : displayText === text
@@ -1113,64 +1099,67 @@ function textClip(
         ? buildProportionalWordTimings(renderedText, durUs, wordTimings[0]?.source ?? 'estimated')
         : [];
 
-  const textScaleKeyframes: Keyframe[] | undefined = useEffects && (
-    (word && durUs >= 140_000)
-    || (isLyrics && isClimaxImpact && durUs >= 400_000)
-    || (kineticSpeechWords && !isDialogue && durUs >= 220_000)
+  // Entrada com "assentamento" suave (1,06 → 1) só para letra; fala nunca pula na tela.
+  const textScaleKeyframes: Keyframe[] | undefined = useEffects && isLyrics && (
+    (word && durUs >= 140_000) || (climax && durUs >= 400_000)
   )
     ? [
-        { atUs: 0, value: word ? 1.28 : kineticSpeechWords ? 1.2 : 1.12, easing: 'ease-out' },
-        { atUs: Math.min(durUs, word ? 120_000 : kineticSpeechWords ? 160_000 : 180_000), value: 1, easing: 'ease-in-out' },
+        { atUs: 0, value: word ? 1.1 : 1.05, easing: 'ease-out' },
+        { atUs: Math.min(durUs, word ? 140_000 : 220_000), value: 1, easing: 'ease-in-out' },
         { atUs: durUs, value: 1, easing: 'linear' },
       ]
     : undefined;
 
+  const size = Math.round(H * (word ? look.wordSize : look.lineSize) * (isLyrics && climax ? 1.08 : 1));
   return baseClip(trackId, null, startS, durS, 0, reason, {
     blendMode,
-    transform: { x: 0, y: Math.round(H * yRatio), scale: 1, rotation: preset === 'anime-katana' && proFxOn ? -2 : 0, opacity: 1, crop: { left: 0, top: 0, right: 0, bottom: 0 } },
+    transform: { x: 0, y: Math.round(H * yRatio), scale: 1, rotation: useEffects ? look.rotation : 0, opacity: 1, crop: { left: 0, top: 0, right: 0, bottom: 0 } },
     ...(textScaleKeyframes ? { keyframes: { 'transform.scale': textScaleKeyframes } } : {}),
     text: TextContentSchema.parse({
       text: renderedText,
-      font,
-      italic,
-      size: Math.round(H * baseSize * sizeMultiplier),
-      weight: preset === 'anime-neon' ? 700 : word || isClimaxImpact || preset === 'anime-manga' ? 900 : isLyrics ? 800 : 700,
-      color,
-      outlineColor,
-      outlineWidth: preset === 'anime-blend' ? 2.5 : word || preset === 'anime-impact' || preset === 'anime-katana' || preset === 'anime-manga' || preset === 'anime-gold-epic' ? 5 : 4,
-      outerOutlineColor,
-      outerOutlineWidth,
-      extrudeDepth,
-      extrudeColor,
-      chromaticAberration,
-      sheen,
-      slashBanner,
-      heroWord,
-      heroFont,
-      heroItalic,
-      heroScale: preset === 'anime-neon' ? 1.14 : 1.25,
-      heroColor,
-      heroTiltDeg,
-      shadow: blendMode !== 'difference',
-      animationIn: preset === 'anime-manga' || preset === 'anime-katana' ? 'slide-left' : isDialogue ? 'fade' : 'pop',
-      animationOut: preset === 'anime-gold-epic' ? 'blur' : 'fade',
+      font: look.font,
+      italic: look.italic,
+      size,
+      weight: look.weight,
+      color: look.color,
+      outlineColor: look.outlineColor,
+      outlineWidth: look.outlineWidth,
+      outerOutlineColor: useEffects ? look.outerOutlineColor : null,
+      outerOutlineWidth: useEffects && look.outerOutlineColor ? look.outerOutlineWidth : 0,
+      extrudeDepth: useEffects ? look.extrudeDepth : 0,
+      extrudeColor: look.extrudeColor,
+      chromaticAberration: useEffects ? look.chromaticAberration : 0,
+      sheen: useEffects && look.sheen,
+      slashBanner: useEffects && look.slashBanner,
+      heroWord: false,
+      heroFont: null,
+      heroItalic: false,
+      heroScale: 1.12,
+      heroColor: null,
+      heroTiltDeg: 0,
+      shadow: true,
+      animationIn: look.animationIn,
+      animationOut: look.animationOut,
+      animationInUs: look.animationInUs,
+      animationOutUs: look.animationOutUs,
       background: 'none',
       backgroundOpacity: 0.78,
       alignment: 'center',
-      maxWidthRatio: 0.86,
-      marginX: Math.round(H * 0.06),
-      marginY: Math.round(H * 0.04),
-      padding: Math.round(H * 0.025),
-      highlightColor,
-      highlightScale: isClimaxImpact ? 1.25 : 1.18,
-      wordAnimation: kineticSpeechWords ? (isDialogue ? 'highlight' : 'pop') : 'highlight',
-      fillStyle,
-      gradientStartColor,
-      gradientEndColor,
-      glowColor,
-      glowIntensity,
-      section: isClimaxImpact ? 'climax' : word || preset === 'anime-neon' ? 'chorus' : 'verse',
-      letterSpacing: word || preset === 'anime-neon' || preset === 'anime-manga' || preset === 'anime-blend' ? 2 : preset === 'anime-gold-epic' ? 3 : 0,
+      maxWidthRatio: look.maxWidthRatio,
+      marginX: Math.round(H * 0.07),
+      marginY: Math.round(H * (isDialogue ? 0.055 : 0.06)),
+      padding: Math.round(H * 0.02),
+      lineSpacing: look.lineSpacing,
+      highlightColor: look.highlightColor(sceneAccent),
+      highlightScale: look.highlightScale,
+      wordAnimation: kineticSpeechWords ? 'highlight' : look.wordAnimation,
+      fillStyle: useEffects ? look.fillStyle : 'solid',
+      gradientStartColor: look.gradientStartColor,
+      gradientEndColor: look.gradientEndColor,
+      glowColor: sceneAccent && look.glowFollowsScene ? sceneAccent : look.glowColor,
+      glowIntensity: useEffects ? (climax ? look.glowClimax : look.glow) : 0,
+      section: climax ? 'climax' : word ? 'chorus' : 'verse',
+      letterSpacing: look.letterSpacing,
       timingPrecision: effectiveWordTimings.length ? 'word' : 'segment',
       wordTimings: effectiveWordTimings,
       ...(transObj
@@ -1183,6 +1172,248 @@ function textClip(
         : {}),
     }),
   });
+}
+
+interface TypographyLook {
+  font: string;
+  weight: number;
+  italic: boolean;
+  uppercase: boolean;
+  lineSize: number;
+  wordSize: number;
+  letterSpacing: number;
+  lineSpacing: number;
+  maxWidthRatio: number;
+  yRatio: number;
+  rotation: number;
+  color: string;
+  outlineColor: string;
+  outlineWidth: number;
+  outerOutlineColor: string | null;
+  outerOutlineWidth: number;
+  extrudeDepth: number;
+  extrudeColor: string;
+  chromaticAberration: number;
+  sheen: boolean;
+  slashBanner: boolean;
+  fillStyle: 'solid' | 'linear-gradient' | 'hollow';
+  gradientStartColor: string;
+  gradientEndColor: string;
+  glowColor: string;
+  glowFollowsScene: boolean;
+  glow: number;
+  glowClimax: number;
+  highlightColor: (sceneAccent: string | null) => string;
+  highlightScale: number;
+  wordAnimation: 'none' | 'highlight' | 'pop' | 'fade';
+  animationIn: 'fade' | 'pop' | 'slide' | 'slide-left' | 'slide-right' | 'blur' | 'typewriter';
+  animationOut: 'fade' | 'slide' | 'pop' | 'blur';
+  animationInUs: number;
+  animationOutUs: number;
+}
+
+/**
+ * Tipografia de edição profissional: cada preset é UM visual coerente.
+ * - fala: legenda limpa (Manrope, frase normal, terço inferior) — nunca disputa com a cena;
+ * - letra: hierarquia por seção (verso discreto, refrão/drop maior e com brilho), palavra
+ *   cantada destacada pela cor (karaokê) e não por troca de fonte.
+ */
+export function typographyLook(
+  preset: LyricTypographyStyle | 'dialogue-dramatic',
+  ctx: { word: boolean; climax: boolean; useEffects: boolean; scenePalette?: SceneTypographyPalette | null },
+): TypographyLook {
+  const base: TypographyLook = {
+    font: 'Montserrat Variable',
+    weight: 800,
+    italic: false,
+    uppercase: true,
+    lineSize: 0.062,
+    wordSize: 0.118,
+    letterSpacing: 4,
+    lineSpacing: 1.12,
+    maxWidthRatio: 0.78,
+    yRatio: ctx.word ? 0 : 0.2,
+    rotation: 0,
+    color: '#ffffff',
+    outlineColor: '#06070b',
+    outlineWidth: 2.2,
+    outerOutlineColor: null,
+    outerOutlineWidth: 0,
+    extrudeDepth: 0,
+    extrudeColor: '#000000',
+    chromaticAberration: 0,
+    sheen: false,
+    slashBanner: false,
+    fillStyle: 'solid',
+    gradientStartColor: '#ffffff',
+    gradientEndColor: '#ffd36b',
+    glowColor: '#ffffff',
+    glowFollowsScene: true,
+    glow: 0,
+    glowClimax: 9,
+    highlightColor: (accent) => accent ?? '#ffd36b',
+    highlightScale: 1.05,
+    wordAnimation: 'highlight',
+    animationIn: ctx.word ? 'pop' : 'blur',
+    animationOut: 'fade',
+    animationInUs: ctx.word ? 140_000 : 260_000,
+    animationOutUs: 200_000,
+  };
+  switch (preset) {
+    case 'anime-dialogue':
+    case 'dialogue-dramatic':
+      return {
+        ...base,
+        font: 'Manrope Variable',
+        weight: ctx.climax ? 800 : 700,
+        uppercase: false,
+        lineSize: ctx.climax ? 0.052 : 0.047,
+        wordSize: 0.052,
+        letterSpacing: 0.3,
+        lineSpacing: 1.16,
+        maxWidthRatio: 0.74,
+        yRatio: 0.385,
+        color: '#ffffff',
+        outlineColor: '#0b0d12',
+        outlineWidth: 2.6,
+        glowFollowsScene: false,
+        glow: 0,
+        glowClimax: 0,
+        highlightColor: () => '#ffffff',
+        highlightScale: 1,
+        wordAnimation: 'none',
+        animationIn: 'fade',
+        animationOut: 'fade',
+        animationInUs: 110_000,
+        animationOutUs: 140_000,
+      };
+    case 'anime-impact':
+      return {
+        ...base,
+        font: 'Anton',
+        weight: 400,
+        lineSize: 0.084,
+        wordSize: 0.14,
+        letterSpacing: 1.5,
+        lineSpacing: 1.02,
+        outlineColor: '#0a0a10',
+        outlineWidth: 2.6,
+        chromaticAberration: ctx.climax && ctx.word ? 1.6 : 0,
+        glowColor: '#ff4d6d',
+        glowClimax: 11,
+        highlightColor: (accent) => accent ?? '#ff4d6d',
+        highlightScale: 1.04,
+        animationIn: 'pop',
+        animationInUs: 120_000,
+      };
+    case 'anime-blend':
+      return {
+        ...base,
+        font: 'Bebas Neue',
+        weight: 400,
+        lineSize: 0.082,
+        wordSize: 0.15,
+        letterSpacing: 3,
+        lineSpacing: 1,
+        outlineWidth: 1.8,
+        glowClimax: 12,
+        highlightColor: (accent) => accent ?? '#7dd3fc',
+        animationIn: ctx.word ? 'pop' : 'blur',
+      };
+    case 'anime-katana':
+      return {
+        ...base,
+        font: 'Permanent Marker',
+        weight: 400,
+        lineSize: 0.07,
+        wordSize: 0.12,
+        letterSpacing: 1,
+        lineSpacing: 1.08,
+        rotation: -2,
+        outlineColor: '#12070b',
+        outlineWidth: 2.4,
+        glowColor: '#ff5364',
+        highlightColor: () => '#ffbe0b',
+        animationIn: 'slide-left',
+        animationInUs: 160_000,
+      };
+    case 'anime-neon':
+      return {
+        ...base,
+        font: 'Teko',
+        weight: 700,
+        lineSize: 0.088,
+        wordSize: 0.15,
+        letterSpacing: 3,
+        lineSpacing: 0.98,
+        color: '#e0fbff',
+        outlineColor: '#041019',
+        outlineWidth: 2,
+        outerOutlineColor: '#00e5ff',
+        outerOutlineWidth: 1,
+        // degradê ciano→branco com brilho neon: lê como neon sem o miolo vazado ilegível
+        fillStyle: 'linear-gradient',
+        gradientStartColor: '#f2feff',
+        gradientEndColor: '#5ee7ff',
+        glowColor: '#00d4ff',
+        glowFollowsScene: false,
+        glow: 10,
+        glowClimax: 16,
+        highlightColor: () => '#ff4d9d',
+      };
+    case 'anime-gold-epic':
+      return {
+        ...base,
+        font: 'Cinzel Variable',
+        weight: 800,
+        lineSize: 0.066,
+        wordSize: 0.11,
+        letterSpacing: 5,
+        color: '#fff7d1',
+        outlineColor: '#1a0e04',
+        outlineWidth: 2,
+        fillStyle: 'linear-gradient',
+        gradientStartColor: '#fff4c2',
+        gradientEndColor: '#f2b33d',
+        glowColor: '#f59e0b',
+        glowFollowsScene: false,
+        glow: 6,
+        glowClimax: 12,
+        highlightColor: () => '#ffffff',
+        animationOut: 'blur',
+      };
+    case 'anime-manga':
+      return {
+        ...base,
+        font: 'Black Ops One',
+        weight: 400,
+        lineSize: 0.068,
+        wordSize: 0.11,
+        letterSpacing: 2,
+        yRatio: ctx.word ? 0 : 0.24,
+        outlineWidth: 2.4,
+        extrudeDepth: 3,
+        extrudeColor: '#0b0b0f',
+        slashBanner: true,
+        outerOutlineColor: '#ffe047',
+        outerOutlineWidth: 1,
+        highlightColor: () => '#ffe047',
+        animationIn: 'slide-left',
+      };
+    case 'lyrics-cinematic':
+    default:
+      // verso em frase normal (lê melhor em português); a palavra solta do refrão vira caixa alta
+      return {
+        ...base,
+        font: ctx.word ? 'Anton' : 'Montserrat Variable',
+        weight: ctx.word ? 400 : 700,
+        uppercase: ctx.word,
+        lineSize: 0.058,
+        letterSpacing: ctx.word ? 2 : 1.2,
+        glow: 0,
+        glowClimax: 8,
+      };
+  }
 }
 
 export interface SubtitleTranslations {
@@ -1219,6 +1450,176 @@ function speechCaptionText(ep: EpisodeInput, speech: SpeechSegment, lang: 'origi
   return speech.text;
 }
 
+/** Motivo dos textos de "fala de impacto" (a frase forte em tipografia grande, palavra por palavra). */
+export const IMPACT_LINE_REASON = 'Fala de impacto';
+
+/** Motivo do título gigante que fica atrás do personagem recortado (V1 → título → personagem em V2). */
+export const TITLE_BEHIND_REASON = 'Título gigante atrás do personagem';
+
+const TITLE_STOPWORDS = new Set([
+  // pt
+  'a', 'o', 'as', 'os', 'um', 'uma', 'de', 'do', 'da', 'dos', 'das', 'em', 'no', 'na', 'nos', 'nas', 'por', 'para', 'pra', 'com', 'sem',
+  'que', 'e', 'ou', 'mas', 'se', 'eu', 'tu', 'voce', 'ele', 'ela', 'nos', 'eles', 'elas', 'me', 'te', 'lhe', 'meu', 'minha', 'seu', 'sua',
+  'isso', 'isto', 'aquilo', 'esse', 'essa', 'este', 'esta', 'nao', 'sim', 'vou', 'vai', 'vamos', 'sou', 'esta', 'estou', 'ser', 'ter', 'tem',
+  'ja', 'mais', 'muito', 'so', 'aqui', 'ali', 'agora', 'nunca', 'jamais', 'quem', 'qual', 'como', 'onde', 'quando', 'porque', 'pois', 'entao',
+  // en
+  'the', 'an', 'and', 'or', 'but', 'of', 'to', 'in', 'on', 'at', 'for', 'with', 'is', 'are', 'was', 'were', 'be', 'been', 'am', 'it', 'its',
+  'that', 'thats', 'this', 'these', 'those', 'you', 'your', 'youre', 'he', 'she', 'we', 'they', 'him', 'her', 'them', 'my', 'our', 'their',
+  'what', 'who', 'why', 'how', 'where', 'when', 'not', 'dont', 'cant', 'wont', 'will', 'just', 'so', 'do', 'does', 'did', 'have', 'has', 'had',
+  'called', 'call', 'can', 'all', 'yes', 'no', 'now', 'here', 'there', 'then', 'than', 'too', 'very', 'gonna', 'get', 'got', 'let', 'lets',
+  // es
+  'el', 'la', 'los', 'las', 'un', 'una', 'y', 'pero', 'del', 'al', 'es', 'yo', 'tu', 'mi', 'su', 'lo', 'le',
+  // interjeição/palavrão não vira título ("WHAT THE HELL" → "HELL" na tela inteira não diz nada)
+  'hell', 'damn', 'heck', 'shit', 'fuck', 'crap', 'droga', 'merda', 'porra', 'caramba', 'diabos', 'cacete', 'nossa',
+]);
+
+/**
+ * Palavra que vira título gigante: a última palavra "de conteúdo" da fala (o grito costuma
+ * terminar na palavra forte: "...isso se chama MEDO!"). Palavras curtas/funcionais não servem.
+ */
+export function titleWordFromLine(text: string): string | null {
+  const words = text.normalize('NFC').replace(/[^\p{L}\p{N}'’\s-]/gu, ' ').split(/\s+/).filter(Boolean);
+  for (let i = words.length - 1; i >= 0; i--) {
+    const w = words[i]!.replace(/^['’-]+|['’-]+$/g, '');
+    const plain = w.toLocaleLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/['’]/g, '');
+    if (w.length >= 3 && w.length <= 10 && !/\d/.test(w) && !/['’]/.test(w) && !TITLE_STOPWORDS.has(plain)) return w.toLocaleUpperCase();
+  }
+  return null;
+}
+
+/** Normaliza o título digitado pelo usuário: 1–2 palavras curtas, caixa alta. */
+export function cleanTitleText(raw: string | undefined | null): string | null {
+  const t = (raw ?? '').replace(/\s+/g, ' ').trim();
+  if (!t) return null;
+  const words = t.split(' ').slice(0, 2);
+  const joined = words.join(' ');
+  return joined.length <= 14 ? joined.toLocaleUpperCase() : (words[0]!.slice(0, 12)).toLocaleUpperCase();
+}
+
+/** Largura média de uma letra em caixa alta, em fração do tamanho da fonte (estimativa por família). */
+function capsWidthPerChar(font: string): number {
+  if (/cinzel|cormorant|playfair|serif/i.test(font)) return 0.74;
+  if (/anton|bebas|oswald|condensed/i.test(font)) return 0.5;
+  return 0.66;
+}
+
+/** Título gigante (tela inteira de largura) para ficar atrás do personagem recortado. */
+function titleBehindClip(trackId: string, startS: number, durS: number, word: string, W: number, H: number, font: string, accent: string | null): Clip {
+  const chars = Math.max(2, Array.from(word).length);
+  // título das edições é sempre bloco pesado e condensado; serifada larga vira "letreiro de filme"
+  if (/cinzel|cormorant|playfair|serif/i.test(font)) font = 'Anton';
+  const size = Math.round(Math.min(H * 0.46, (W * 0.9) / (chars * capsWidthPerChar(font) * 1.16)));
+  const durUs = Math.max(200_000, Math.round(durS * 1e6));
+  return baseClip(trackId, null, startS, durS, 0, `${TITLE_BEHIND_REASON}: "${word}"`, {
+    transform: { x: 0, y: Math.round(-H * 0.06), scale: 1, rotation: 0, opacity: 1, crop: { left: 0, top: 0, right: 0, bottom: 0 } },
+    keyframes: {
+      // entra grande e "assenta" devagar: o título respira atrás do personagem
+      'transform.scale': [
+        { atUs: 0, value: 1.16, easing: 'linear' },
+        { atUs: Math.min(durUs, 180_000), value: 1.03, easing: 'ease-out' },
+        { atUs: durUs, value: 1, easing: 'linear' },
+      ],
+    },
+    text: TextContentSchema.parse({
+      text: word,
+      font,
+      size,
+      weight: /anton|bebas/i.test(font) ? 400 : 800,
+      color: '#ffffff',
+      outlineColor: null,
+      outlineWidth: 0,
+      shadow: true,
+      behindCutout: true,
+      animationIn: 'fade',
+      animationInUs: 60_000,
+      animationOut: 'fade',
+      animationOutUs: 90_000,
+      background: 'none',
+      alignment: 'center',
+      maxWidthRatio: 1,
+      marginX: 0,
+      marginY: 0,
+      padding: 0,
+      lineSpacing: 0.9,
+      letterSpacing: Math.round(H * 0.004),
+      fillStyle: 'solid',
+      glowColor: accent ?? '#ffffff',
+      glowIntensity: 6,
+      wordAnimation: 'none',
+      section: 'climax',
+      timingPrecision: 'segment',
+    }),
+  });
+}
+
+/** Texto que vai para a tela: a tradução (pt), se houver, senão o original. */
+function speechDisplayText(text: string, translations?: SubtitleTranslations | string | null): string {
+  const obj: Record<string, string> | undefined = typeof translations === 'string' ? { pt: translations } : (translations as Record<string, string> | null | undefined) ?? undefined;
+  const chosen = ['pt', 'pt-BR'].map((language) => obj?.[language]).find((value) => !!value?.trim());
+  return (chosen ?? text).replace(/\s+/g, ' ').trim();
+}
+
+/** A fala é curta e forte o bastante para virar tipografia grande (grito, frase antes do drop). */
+function isImpactLine(text: string, impact: number, kind: string): boolean {
+  const words = text.trim().split(/\s+/).filter(Boolean).length;
+  // só o grito forte e curto ("O que é você?!", "Eu não vou desistir!"): o resto é legenda normal
+  return words >= 1 && words <= 7 && text.trim().length <= 42 && kind === 'grito' && impact >= 0.9;
+}
+
+/**
+ * Fala de impacto: a frase marcante aparece grande, palavra por palavra no tempo da fala, na fonte
+ * de impacto do AMV e no terço de baixo (o rosto de quem fala fica livre) — como nas edições, em vez
+ * de legenda pequena no rodapé.
+ */
+function addImpactLine(
+  commands: Command[],
+  trackId: string,
+  startS: number,
+  durationS: number,
+  displayText: string,
+  height: number,
+  preset: LyricTypographyStyle,
+  useEffects: boolean | undefined,
+  originalText?: string,
+  width = Math.round((height * 16) / 9),
+): void {
+  const text = displayText.replace(/^["“'\s]+|["”'\s]+$/g, '');
+  const original = originalText?.replace(/\s+/g, ' ').trim();
+  const reason = `${IMPACT_LINE_REASON}: "${text}"${original && original !== text ? ` · original: "${original}"` : ''}`;
+  if (!text || durationS <= 0.2) return;
+  const chunks = splitKineticChunks(text, durationS);
+  const weights = chunks.map((chunk) => Math.max(2, Array.from(chunk).length + 2));
+  const total = weights.reduce((sum, w) => sum + w, 0);
+  // a última palavra fica um pouco além da fala para dar tempo de ler
+  const span = durationS + Math.min(0.5, durationS * 0.25);
+  let t = startS;
+  chunks.forEach((chunk, i) => {
+    const len = i === chunks.length - 1 ? startS + span - t : (span * weights[i]!) / total;
+    const clip = textClip(trackId, t, Math.max(0.2, len), chunk, height, 'word', reason, true, 1, undefined, preset, undefined, useEffects, false,
+      { accent: '#ffd36b', highlight: '#fff2c4', brightness: 0.45, focusY: 0.45, character: true });
+    // a fala de impacto não pode parecer mais um verso da letra: branca, maior, com brilho quente
+    if (clip.text) {
+      // grande, mas sempre numa linha só: a entrada "pop" (escala 1,1) não pode quebrar a frase
+      // em duas linhas e depois juntar de novo (a palavra pulava de lugar no primeiro quadro)
+      const chars = Math.max(1, Array.from(clip.text.text).length);
+      const fitSize = (width * clip.text.maxWidthRatio) / (chars * capsWidthPerChar(clip.text.font) * 1.14);
+      clip.text = {
+        ...clip.text,
+        size: Math.round(Math.min(clip.text.size * 1.3, fitSize)),
+        color: '#ffffff',
+        fillStyle: 'solid',
+        outlineColor: '#0b0d12',
+        outlineWidth: Math.max(clip.text.outlineWidth, Math.round(height * 0.004)),
+        glowColor: '#ff6a3d',
+        glowIntensity: useEffects === false ? 0 : Math.max(clip.text.glowIntensity, 0.55),
+        highlightColor: '#ffd36b',
+      };
+    }
+    commands.push({ type: 'clip.add', clip });
+    t += len;
+  });
+}
+
 function addCaptionPhrases(
   commands: Command[],
   trackId: string,
@@ -1240,8 +1641,54 @@ function addCaptionPhrases(
   });
 }
 
+const STANDARD_FPS: { num: number; den: number }[] = [
+  { num: 24000, den: 1001 },
+  { num: 24, den: 1 },
+  { num: 25, den: 1 },
+  { num: 30000, den: 1001 },
+  { num: 30, den: 1 },
+  { num: 60000, den: 1001 },
+  { num: 60, den: 1 },
+];
+
+/**
+ * Taxa de quadros que a montagem deve usar: a mesma dos episódios. Anime é 23,976 —
+ * exportar a 30 repete 1 quadro a cada 4 (tremido/judder) e desalinha os cortes do quadro
+ * original. Só troca quando o projeto não tem clipes de vídeo feitos à mão.
+ */
+export function sourceMatchedFps(project: Project, episodes: EpisodeInput[]): { num: number; den: number } | null {
+  const rates = episodes
+    .map((ep) => ep.sourceFps)
+    .filter((fps): fps is { num: number; den: number } => !!fps && fps.num > 0 && fps.den > 0)
+    .map((fps) => fps.num / fps.den)
+    .filter((value) => Number.isFinite(value) && value >= 10 && value <= 121);
+  if (!rates.length) return null;
+  const sorted = [...rates].sort((a, b) => a - b);
+  const median = sorted[Math.floor(sorted.length / 2)]!;
+  const target = STANDARD_FPS.reduce((best, fps) => (
+    Math.abs(fps.num / fps.den - median) < Math.abs(best.num / best.den - median) ? fps : best
+  ), STANDARD_FPS[0]!);
+  if (Math.abs(target.num / target.den - median) > 0.6) return null;
+  const current = project.settings.fps;
+  if (current.num * target.den === target.num * current.den) return null;
+  const videoTracks = new Set(project.tracks.filter((t) => t.kind === 'video').map((t) => t.id));
+  const manualVideo = project.clips.some((clip) => videoTracks.has(clip.trackId) && clip.origin !== 'ai' && clip.assetId);
+  return manualVideo ? null : target;
+}
+
 /** Gera a montagem. Não mexe em nada: devolve os comandos para aplicar (um único desfazer). */
 export function generateAmv(project: Project, music: MusicInput, episodes: EpisodeInput[], opts: GenerateOptions): GenerateResult {
+  const matchedFps = sourceMatchedFps(project, episodes.filter((ep) => !(opts.exclude ?? []).includes(ep.assetId)));
+  if (matchedFps) {
+    const retimed: Project = { ...project, settings: { ...project.settings, fps: matchedFps } };
+    const result = generateAmvAt(retimed, music, episodes, opts);
+    result.commands.unshift({ type: 'settings.update', patch: { fps: matchedFps } });
+    return result;
+  }
+  return generateAmvAt(project, music, episodes, opts);
+}
+
+function generateAmvAt(project: Project, music: MusicInput, episodes: EpisodeInput[], opts: GenerateOptions): GenerateResult {
   const r = generateInner(project, music, episodes, opts);
   // episódio horizontal em projeto vertical/quadrado: preenche o quadro em vez de faixas pretas
   const video = new Set(project.tracks.filter((t) => t.kind === 'video').map((t) => t.id));
@@ -1260,6 +1707,19 @@ export function generateAmv(project: Project, music: MusicInput, episodes: Episo
       }
     }
   }
+  // última camada: revisão final do diretor sobre a montagem inteira
+  const resolved = opts.autonomous ? resolveAutonomousOptions(music, episodes, opts) : opts;
+  const polished = polishGeneratedAssembly({
+    project,
+    commands: r.commands,
+    music: music.analysis,
+    episodes: episodes.filter((ep) => !(opts.exclude ?? []).includes(ep.assetId)),
+    opts: resolved,
+    musicRange: r.summary.musicRange,
+    dropS: r.summary.drop,
+  });
+  r.commands = polished.commands;
+  r.finalReview = polished.report;
   return r;
 }
 
@@ -1297,8 +1757,8 @@ export function resolveAutonomousOptions(
   const avgEnergy = m.energy.length ? m.energy.reduce((a, b) => a + b, 0) / m.energy.length : 0.5;
   // Avalia o estilo rítmico/narrativo real sem deixar a presença de letra sequestrar os cortes na batida
   const rec = recommendStyle(activeEps.map((ep) => ({ analysis: ep.analysis, visual: ep.vision })), m, false);
-  let style: StyleId = rec.style;
-  if (style === 'discurso' && (hasFights || avgEnergy >= 0.45)) {
+  let style: StyleId = base.lockedStyle ?? rec.style;
+  if (!base.lockedStyle && style === 'discurso' && (hasFights || avgEnergy >= 0.45)) {
     style = avgEnergy >= 0.64 ? 'hype' : 'superacao';
   }
   const intensity: 0 | 1 | 2 | 3 = m.bpm >= 138 || avgEnergy >= 0.72
@@ -1311,9 +1771,12 @@ export function resolveAutonomousOptions(
     : hasFights || avgEnergy >= 0.56 || m.drops.length > 0
       ? 'hype'
       : 'balanced';
+  // AMV longo (música inteira): conta o episódio do começo ao fim — calmaria nos versos, lutas
+  // no refrão/drop. Só lutas não bastam para 3–4 min sem repetir e sem "cena de reserva".
+  const longForm = base.durationS >= 75;
   const focus: 'fight' | 'mix' = base.sequenceIds?.length
     ? 'fight'
-    : hasFights && style !== 'discurso'
+    : hasFights && style !== 'discurso' && !longForm
       ? 'fight'
       : 'mix';
   const strongSpeeches = activeEps
@@ -1350,7 +1813,8 @@ export function resolveAutonomousOptions(
     animeHitAudio: true,
     useSfx: base.useSfx !== false,
     sfxMode: base.sfxMode === 'off' ? 'off' : 'hits-only',
-    lyricStyle: 'anime-blend',
+    // a fonte da letra sai do estilo escolhido (lyricTypeSystem), também nas variações do torneio
+    lyricStyle: undefined,
     dynamicTypography: true,
   };
 }
@@ -1412,7 +1876,15 @@ function generateInner(project: Project, music: MusicInput, episodes: EpisodeInp
       sequenceOrders.set(`${ep.assetId}#${sequence.id}`, index);
     }
   }
+  const gapSequenceOrder = (ep: EpisodeInput, startS: number) =>
+    (ep.analysis.sequences ?? []).filter((sequence) => sequence.startS <= startS + 1e-3).length - 0.5;
   const sequenceFor = (ep: EpisodeInput, shot: Shot) => ep.analysis.sequences?.find((sequence) => shot.startS >= sequence.startS - 1e-3 && shot.endS <= sequence.endS + 1e-3);
+  const creditsCache = new Map<string, { startS: number; endS: number }[]>();
+  const creditsOf = (ep: EpisodeInput) => {
+    let spans = creditsCache.get(ep.assetId);
+    if (!spans) creditsCache.set(ep.assetId, (spans = likelyCreditsSpans(ep.analysis)));
+    return spans;
+  };
   /** Fala só vale se vier da luta escolhida (ou de perto dela): senão mistura personagens/cenas. */
   const nearPool = (ep: EpisodeInput, sp: SpeechSegment) => !fight || plan.pool.some((e) => e.ep.assetId === ep.assetId && sp.startS >= e.seq.startS - 15 && sp.endS <= e.seq.endS + 5);
   /** Quando há filtro de personagem, a fala só entra se a cena correspondente tiver um dos personagens pedidos. */
@@ -1428,10 +1900,12 @@ function generateInner(project: Project, music: MusicInput, episodes: EpisodeInp
   // ---------------------------------------------------------------- trecho da música
   let range: [number, number];
   if (opts.musicStartS !== null) range = chooseMusicRange(m, opts.durationS, opts.musicStartS);
-  else if (fight) {
-    const best = suggestMusicRanges(m, opts.durationS, plan.fit, 1)[0];
+  else {
+    // o melhor trecho para a duração e para a intenção (luta, superação, emoção…), começando e
+    // terminando em frase da música e sem cortar verso da letra no meio
+    const best = bestMusicWindows(m, opts.durationS, { style: opts.style, fit: plan.fit, lyrics: opts.lyrics }, 1)[0];
     range = best ? [best.startS, best.endS] : chooseMusicRange(m, opts.durationS, null);
-  } else range = chooseMusicRange(m, opts.durationS, null);
+  }
   const D = range[1] - range[0];
   const dropAbs = pickWindowDrop(m, range[0], range[1], beatOffsetS);
   const dropT = dropAbs === null ? null : dropAbs - range[0];
@@ -1672,6 +2146,8 @@ function generateInner(project: Project, music: MusicInput, episodes: EpisodeInp
   const REPEAT_WARNING = 'Poucas cenas em sequência para o tamanho do vídeo: algumas se repetem. Importe mais episódios ou escolha mais lutas.';
   const slots = makeSlots(m, range, style, opts.intensity, opts.lyrics, beatOffsetS);
   const candidates: Candidate[] = [];
+  /** Plano de origem de cada trecho de um plano longo fatiado. */
+  const sliceParent = new Map<string, { startS: number; endS: number }>();
   const opEdReserve: Candidate[] = [];
   const darkReserve: Candidate[] = [];
   const consider = (ep: EpisodeInput, shot: Shot) => {
@@ -1686,6 +2162,9 @@ function generateInner(project: Project, music: MusicInput, episodes: EpisodeInp
     const isClutteredCredit = !strictFightSelection && (localFeatures?.textClutterScore ?? 0) >= 0.72;
     // Em episódios completos (>= 18 min), desprioriza janelas típicas de abertura/encerramento (créditos)
     // exceto quando o usuário selecionou manualmente uma luta específica ali.
+    // Abertura/encerramento com créditos (sem diálogo por ~1 min no começo ou no fim do episódio):
+    // nunca entra no AMV — aparecia o nome da equipe em japonês e a letra do encerramento na tela.
+    if (!strictFightSelection && creditsOf(ep).some((span) => shot.startS < span.endS - 0.1 && shot.endS > span.startS + 0.1)) return;
     const isLikelyOpEd = !strictFightSelection
       && ep.analysis.durationS >= 1080
       && (shot.startS < 92 || shot.endS > ep.analysis.durationS - 92);
@@ -1694,7 +2173,9 @@ function generateInner(project: Project, music: MusicInput, episodes: EpisodeInp
       : isLikelyOpEd || isClutteredCredit
         ? opEdReserve
         : candidates;
-    const sequenceOrder = sequenceOrders.get(seq) ?? 0;
+    // plano fora de qualquer sequência fica entre as sequências vizinhas (ordem do episódio); antes
+    // valia 0 e, depois da 1ª sequência, todo o resto do episódio deixava de contar como "à frente"
+    const sequenceOrder = sequence ? sequenceOrders.get(seq) ?? 0 : gapSequenceOrder(ep, shot.startS);
     const episodeOrder = episodeOrders.get(ep.assetId) ?? Number.MAX_SAFE_INTEGER;
     // Subdivide planos longos em trechos não sobrepostos nos estilos de corte dinâmico
     // (mantém planos longos inteiros em estilos lentos como Emocional).
@@ -1715,6 +2196,7 @@ function generateInner(project: Project, music: MusicInput, episodes: EpisodeInp
     }
     const sliceLen = shotDur / sliceCount;
     for (let i = 0; i < sliceCount; i++) {
+      sliceParent.set(i === 0 ? id : `${ep.assetId}@${Math.round((shot.startS + i * sliceLen) * 1000) / 1000}`, { startS: shot.startS, endS: shot.endS });
       const sStart = Math.round((shot.startS + i * sliceLen) * 1000) / 1000;
       const sEnd = i === sliceCount - 1 ? shot.endS : Math.round((shot.startS + (i + 1) * sliceLen) * 1000) / 1000;
       const subShot: Shot = i === 0 ? { ...shot, startS: shot.startS, endS: sEnd } : { ...shot, startS: sStart, endS: sEnd };
@@ -1871,6 +2353,22 @@ function generateInner(project: Project, music: MusicInput, episodes: EpisodeInp
     })
     : consolidatedVisualSlots;
   for (const sl of shapedVisualSlots) splitFit(sl);
+  // Música longa com pouco episódio: mais cortes do que cenas distintas = trecho repetido. Junta
+  // pares de cortes nos trechos calmos/médios (nunca no drop nem em palavra da letra) até caber no
+  // material; o refrão/drop continua com o corte mais rápido.
+  if (D >= 75 && candidates.length) {
+    const budget = Math.floor(candidates.length * 0.82);
+    for (let pass = 0; pass < 4 && fitSlots.length > budget; pass++) {
+      const energyCap = 0.8 + pass * 0.05;
+      for (let i = 0; i + 1 < fitSlots.length && fitSlots.length > budget; i++) {
+        const a = fitSlots[i]!;
+        const b = fitSlots[i + 1]!;
+        if (a.isDrop || b.isDrop || a.word || b.word || a.lyricCueKey || b.lyricCueKey || a.section !== b.section) continue;
+        if (Math.max(a.energy, b.energy) >= energyCap || b.endS - a.startS > longest) continue;
+        fitSlots.splice(i, 2, { ...a, endS: b.endS, energy: Math.max(a.energy, b.energy) });
+      }
+    }
+  }
   // Quantiza todas as fronteiras à grade de frames. A mesma fronteira compartilhada
   // recebe sempre o mesmo arredondamento, evitando lacunas e sobreposições acumuladas.
   {
@@ -2110,7 +2608,77 @@ function generateInner(project: Project, music: MusicInput, episodes: EpisodeInp
     return { breakdown, score: breakdown.total + dropSequenceBonus + creativeDirectorBonus + mixVarietyBonus };
   };
 
-  const sequencePlan = planSequence(fitSlots, candidates, {
+  const storyTotalS = Math.max(1, range[1] - range[0]);
+  const pacedNarrative = !fight && organizationMode === 'narrative' && storyTotalS >= 75;
+  // História no ritmo da música: em AMV longo, o plano anda pelo episódio no mesmo passo da música
+  // (com folga maior no drop/refrão para buscar a luta) e guarda trechos suficientes para o final.
+  // Sem isso o plano chegava ao fim do episódio na metade da música e o resto virava colagem.
+  interface PaceCtx { offset: number; slots: number; total: number; rank: Map<string, number>; count: Map<string, number> }
+  const makePaceCtx = (pool: Candidate[], offset: number, slots: number): PaceCtx => {
+    const rank = new Map<string, number>();
+    const count = new Map<string, number>();
+    const byAsset = new Map<string, Candidate[]>();
+    for (const candidate of pool) {
+      const list = byAsset.get(candidate.assetId);
+      if (list) list.push(candidate);
+      else byAsset.set(candidate.assetId, [candidate]);
+    }
+    for (const [assetId, list] of byAsset) {
+      list.sort((x, y) => x.sourceStartS - y.sourceStartS);
+      list.forEach((candidate, i) => rank.set(candidate.id, i));
+      count.set(assetId, list.length);
+    }
+    return { offset, slots, total: pool.length, rank, count };
+  };
+  let activePace = makePaceCtx(candidates, 0, fitSlots.length);
+  /** Índice do 1º slot do trecho que o planejador está montando (o arco monta um ato por vez). */
+  let plannerOffset = 0;
+  const storyPaced = (
+    slotIndex: number,
+    musicSlot: { startS: number; endS: number; isDrop: boolean; energy: number },
+    forward: Candidate[],
+    progress: ReadonlyMap<string, { sourceEndS: number }>,
+  ): Candidate[] => {
+    const ctx = activePace;
+    const storyRank = ctx.rank;
+    const f = (slotIndex - ctx.offset) / Math.max(1, ctx.slots);
+    const highEnergy = musicSlot.isDrop || musicSlot.energy >= 0.7;
+    const remainingSlots = ctx.offset + ctx.slots - slotIndex;
+    const minForward = new Map<string, number>();
+    const forwardCount = new Map<string, number>();
+    for (const c of forward) {
+      minForward.set(c.assetId, Math.min(minForward.get(c.assetId) ?? Number.POSITIVE_INFINITY, storyRank.get(c.id) ?? 0));
+      forwardCount.set(c.assetId, (forwardCount.get(c.assetId) ?? 0) + 1);
+    }
+    const caps = new Map<string, number>();
+    for (const [assetId, first] of minForward) {
+      const n = ctx.count.get(assetId) ?? 1;
+      // quantos trechos ainda dá para pular sem faltar cena para o resto do trecho
+      const slack = Math.max(0, (forwardCount.get(assetId) ?? 0) - remainingSlots * (n / Math.max(1, ctx.total)) * 1.2);
+      const jump = Math.round(slack * (highEnergy ? 0.3 : 0.1));
+      caps.set(assetId, first + Math.max(slack >= 1 ? 1 : 0, Math.min(jump, Math.max(1, (f + (highEnergy ? 0.1 : 0.05)) * n - first))));
+    }
+    let paced = forward.filter((candidate) => (storyRank.get(candidate.id) ?? 0) <= (caps.get(candidate.assetId) ?? Number.POSITIVE_INFINITY));
+    // plano longo (respiro de 3–4 s) precisa de cena comprida: estende a janela só até as próximas
+    // que cabem, em vez de deixar o planejador pular para qualquer ponto do episódio
+    const minLen = (musicSlot.endS - musicSlot.startS) * 0.6;
+    const fitting = (c: Candidate) => c.sourceEndS - c.sourceStartS + 1e-6 >= minLen;
+    if (!paced.some(fitting)) {
+      const next = forward
+        .filter(fitting)
+        .sort((a, b) => (storyRank.get(a.id) ?? 0) - (storyRank.get(b.id) ?? 0))[0];
+      if (next) paced = [...paced, next];
+    }
+    // dois trechos do mesmo plano em seguida = corte que não aparece (ou "pulo" no mesmo quadro)
+    const sameShotAsLast = (candidate: Candidate) => {
+      const parent = sliceParent.get(candidate.id);
+      const last = progress.get(candidate.assetId);
+      return Boolean(parent && last && last.sourceEndS > parent.startS + 0.01 && last.sourceEndS <= parent.endS + 0.01);
+    };
+    const varied = paced.filter((candidate) => !sameShotAsLast(candidate));
+    return varied.length ? varied : paced.length ? paced : forward;
+  };
+  const plannerOptions: SequencePlannerOptions<Candidate, Slot> = {
     // No foco em lutas, percorre as sequências escolhidas em ordem de origem.
     // O modo narrativo podia começar pela luta mais forte e, ao esgotá-la,
     // considerar a luta anterior inacessível, repetindo cenas da primeira.
@@ -2166,7 +2734,9 @@ function generateInner(project: Project, music: MusicInput, episodes: EpisodeInp
           return windowFits;
         }
       : organizationMode === 'narrative' && fitSlots.length > 3
-      ? (slotIndex, musicSlot, forward, progress) => {
+      ? (localSlotIndex, musicSlot, allForward, progress) => {
+          const slotIndex = plannerOffset + localSlotIndex;
+          const forward = pacedNarrative ? storyPaced(slotIndex, musicSlot, allForward, progress) : allForward;
           const byAsset = new Map<string, Candidate[]>();
           for (const candidate of forward) {
             const list = byAsset.get(candidate.assetId) ?? [];
@@ -2264,18 +2834,54 @@ function generateInner(project: Project, music: MusicInput, episodes: EpisodeInp
           return [...new Map(window.map((candidate) => [candidate.id, candidate])).values()].slice(0, 16);
         }
       : undefined,
-  });
+  };
+  // Arco da história (música longa): não é o episódio em ordem do minuto 0 ao 25, é uma montagem.
+  // Gancho com o fim (ele vencendo) → volta ao começo → escalada → fundo do poço antes do drop →
+  // virada no drop → final com a vitória. Cada ato anda em ordem dentro do seu trecho do episódio,
+  // então a mesma cena e os mesmos personagens seguem juntos (nada de pular de personagem à toa).
+  const storyArc = pacedNarrative && storyTotalS >= 60 && dropT !== null
+    ? planStoryArc({ slots: fitSlots, candidates, dropS: dropT, sections: m.sections.map((sec) => ({ ...sec, startS: sec.startS - range[0], endS: sec.endS - range[0] })), durationS: D, sceneTypeOf: (c) => visionOf(c.ep, c.shot)?.sceneType ?? visionOf(c.ep, c.shot)?.local?.sceneType })
+    : null;
+  let sequencePlan: ReturnType<typeof planSequence<Candidate, Slot>>;
+  if (storyArc) {
+    const choices: (Candidate | null)[] = [];
+    const repeatedSlots: number[] = [];
+    let totalScore = 0;
+    const usedIds = new Set<string>();
+    for (const act of storyArc.acts) {
+      const actSlots = fitSlots.slice(act.from, act.to);
+      if (!actSlots.length) continue;
+      const pool = act.pool.filter((candidate) => !usedIds.has(candidate.id));
+      plannerOffset = act.from;
+      activePace = makePaceCtx(pool, act.from, actSlots.length);
+      const part = planSequence(actSlots, pool.length ? pool : candidates.filter((c) => !usedIds.has(c.id)), plannerOptions);
+      part.choices.forEach((choice) => { if (choice) usedIds.add(choice.id); });
+      choices.push(...part.choices);
+      repeatedSlots.push(...part.repeatedSlots.map((i) => i + act.from));
+      totalScore += part.totalScore;
+    }
+    plannerOffset = 0;
+    activePace = makePaceCtx(candidates, 0, fitSlots.length);
+    sequencePlan = { choices, repeatedSlots, totalScore };
+  } else {
+    sequencePlan = planSequence(fitSlots, candidates, plannerOptions);
+  }
+  const arcActAt = (slotIndex: number) => storyArc?.acts.find((act) => slotIndex >= act.from && slotIndex < act.to);
   if (sequencePlan.repeatedSlots.length && !warnings.includes(REPEAT_WARNING)) warnings.push(REPEAT_WARNING);
   let syncedHits = 0;
   let hitSlots = 0;
   let speedRamps = 0;
+  let velocityRamps = 0;
+  let lastVelocityRampS = Number.NEGATIVE_INFINITY;
   let lastImpactFxS = Number.NEGATIVE_INFINITY;
   // tremida fora do drop: só em tempo forte ou acento real, no máximo uma por compasso
   // (antes saía em quase metade dos clipes e virava ruído visual)
   let lastShakeS = Number.NEGATIVE_INFINITY;
+  let lastFlashS = Number.NEGATIVE_INFINITY;
   const barS = 4 * 60 / Math.max(40, m.bpm || 120);
   const timelineDownbeats = m.downbeats.map((d) => d + beatOffsetS - range[0]);
   const onDownbeat = (t: number) => timelineDownbeats.some((d) => Math.abs(d - t) < 0.06);
+  const slotBeats = m.beats.map((b) => b + beatOffsetS - range[0]);
   let lastDecorativeTransitionS = Number.NEGATIVE_INFINITY;
   let prev: Candidate | null = null;
   let prevSlot: Slot | null = null;
@@ -2293,6 +2899,9 @@ function generateInner(project: Project, music: MusicInput, episodes: EpisodeInp
     streamIndex: number | null;
     palette: SceneTypographyPalette | null;
     hasSubject: boolean;
+    likelyCharacter: boolean;
+    /** Plano de rosto/personagem em quadro (diálogo, reação, contemplação, tensão ou fala/grito). */
+    faceShot: boolean;
     transitionKind: string | null;
     lyricCueKey?: string;
     lyricMatchScore?: number;
@@ -2309,6 +2918,8 @@ function generateInner(project: Project, music: MusicInput, episodes: EpisodeInp
     return list.some(([a, b]) => startS < b - 0.15 && endS > a + 0.15);
   };
   let rescuedSlots = 0;
+  /** Reservas que reaproveitaram material já usado (as únicas que merecem aviso). */
+  let rescuedRepeats = 0;
   let darkRescuedSlots = 0;
   let unfilledSlots = 0;
   const rescueSlot = (slot: Slot, currentSlotIndex: number): { candidate: Candidate; scored: NonNullable<ReturnType<typeof scoreCandidate>> } | null => {
@@ -2324,7 +2935,21 @@ function generateInner(project: Project, music: MusicInput, episodes: EpisodeInp
     const isEdgeSlot = currentSlotIndex === 0 || currentSlotIndex === fitSlots.length - 1;
     // Primeiro tenta material inédito E visualmente único (sem fingerprint clonado).
     // Só repete depois que não há mais nenhuma cena inédita capaz de caber no slot.
+    // com o arco da história, a reserva sai do trecho do episódio daquele ato (ou de perto dele):
+    // um plano longo sem cena que caiba no gancho não pode puxar uma cena solta do começo
+    const act = arcActAt(currentSlotIndex);
+    const actIds = act ? new Set(act.pool.map((candidate) => candidate.id)) : null;
+    const actSpan = act?.pool.length
+      ? { lo: Math.min(...act.pool.map((c) => c.sourceStartS)), hi: Math.max(...act.pool.map((c) => c.sourceEndS)), asset: act.pool[0]!.assetId }
+      : null;
+    const sourceSpanS = Math.max(1, ...candidates.map((c) => c.sourceEndS)) - Math.min(...candidates.map((c) => c.sourceStartS));
+    const nearAct = (candidate: Candidate) => Boolean(actSpan && candidate.assetId === actSpan.asset
+      && candidate.sourceStartS >= actSpan.lo - sourceSpanS * 0.2 && candidate.sourceStartS <= actSpan.hi + sourceSpanS * 0.2);
     const tiers: ((candidate: Candidate) => boolean)[] = [
+      ...(actIds ? [
+        (candidate: Candidate) => actIds.has(candidate.id) && isFresh(candidate) && candidate.id !== prev?.id,
+        (candidate: Candidate) => nearAct(candidate) && isFresh(candidate) && candidate.id !== prev?.id,
+      ] : []),
       (candidate) => isFresh(candidate) && isVisuallyUnique(candidate) && candidate.id !== prev?.id && isForwardForFight(candidate),
       (candidate) => isFresh(candidate) && isVisuallyUnique(candidate) && candidate.id !== prev?.id,
       (candidate) => isFresh(candidate) && candidate.id !== prev?.id && isForwardForFight(candidate),
@@ -2372,6 +2997,7 @@ function generateInner(project: Project, music: MusicInput, episodes: EpisodeInp
         continue;
       }
       c = rescue.candidate;
+      if (used.has(c.id) || overlapsUsedInterval(c.assetId, c.sourceStartS, c.sourceEndS)) rescuedRepeats++;
       scored = {
         ...rescue.scored,
         breakdown: {
@@ -2557,9 +3183,95 @@ function generateInner(project: Project, music: MusicInput, episodes: EpisodeInp
       }
     }
 
-    const priorGrade = project.clips.find((old) =>
+    // Rampa de velocidade das edições de referência ("velocity"): o plano segurado do refrão/drop
+    // chega acelerado no golpe e o golpe fica em câmera lenta. Antes a rampa só existia quando o
+    // episódio tinha o dobro do FPS do projeto (nunca acontece com anime a 23,976); agora a
+    // exportação interpola o movimento (minterpolate) e o golpe continua caindo na batida.
+    let speedSourceSpanUs: number | null = null;
+    const velocityStyle = opts.style === 'hype' || opts.style === 'rapido' || opts.style === 'superacao';
+    const velocityImpact = (visual?.action === 'combate' && (visual.confidence ?? 0) >= 0.7)
+      || (c.shot.tags.includes('impacto') && c.shot.motion >= 0.45);
+    if (
+      !speedKeyframes.length && velocityStyle && opts.adaptiveSpeed !== false && opts.useEffects !== false
+      && editorialDirection !== 'cinematic' && !c.ep.variableFrameRate && speed === 1
+      && (sl.isDrop || (/refr|drop/i.test(sl.section) && sl.energy >= 0.72))
+      && len >= 0.55 && len <= 2.2 && velocityImpact
+      && Number.isFinite(c.shot.peakS) && c.shot.peakS > c.shot.startS && c.shot.peakS < c.shot.endS
+      && velocityRamps < Math.max(1, Math.floor(D / 14)) && sl.startS - lastVelocityRampS >= 3.5
+    ) {
+      const durUs = us(len);
+      // golpe no corte: segura o impacto lento e sai acelerando
+      const slowFirst: Keyframe[] = [
+        { atUs: 0, value: 0.45, easing: 'linear' },
+        { atUs: Math.round(durUs * 0.55), value: 0.45, easing: 'linear' },
+        { atUs: durUs, value: 1.5, easing: 'ease-in-out' },
+      ];
+      // chega rápido e o golpe cai numa batida dentro do plano (ou a ~40%)
+      const internal = slotBeats.find((b) => b >= sl.startS + len * 0.3 && b <= sl.startS + len * 0.62);
+      const internalImpactUs = us((internal ?? sl.startS + len * 0.4) - sl.startS);
+      const fastIn: Keyframe[] = [
+        { atUs: 0, value: 1.9, easing: 'linear' },
+        { atUs: Math.max(1, internalImpactUs - 60_000), value: 1.9, easing: 'linear' },
+        { atUs: Math.min(durUs - 1, internalImpactUs + 50_000), value: 0.45, easing: 'ease-in-out' },
+        { atUs: durUs, value: 0.5, easing: 'linear' },
+      ];
+      // Sem golpe no corte, tenta primeiro "chega rápido"; se a preparação não cabe no plano
+      // (o pico costuma estar logo no começo), o golpe vai para o corte (que já é batida) e fica lento.
+      const variants: { curve: Keyframe[]; impactAtUs: number; slowFirst: boolean }[] = hit
+        ? [{ curve: slowFirst, impactAtUs: 0, slowFirst: true }]
+        : [{ curve: fastIn, impactAtUs: internalImpactUs, slowFirst: false }, { curve: slowFirst, impactAtUs: 0, slowFirst: true }];
+      for (const variant of variants) {
+        const probe = baseClip(v1.id, c.ep.assetId, sl.startS, len, srcIn, '', { keyframes: { speed: variant.curve } });
+        // as integrais da curva vêm em SEGUNDOS de origem (valor × tempo); aqui tudo é em µs
+        const totalUs = speedCurveTotal(probe) * S;
+        const beforeUs = speedCurveIntegral(probe, variant.impactAtUs) * S;
+        const rampIn = c.shot.peakS - beforeUs / S;
+        const rampOut = rampIn + totalUs / S;
+        // câmera lenta só onde há movimento de verdade no trecho lento: anime segura o desenho
+        // depois do golpe (tremida/brilho sobre um quadro parado) e a rampa virava um "congelado"
+        const slowFrom = variant.slowFirst ? rampIn : c.shot.peakS;
+        // Só com movimento medido no trecho lento (evento com direção e confiança). A medida de
+        // movimento do plano inteiro não serve: soco segurado com fogo tremendo mede "muito
+        // movimento" e em câmera lenta vira quadro parado. Na dúvida, sem câmera lenta.
+        const moving = (visual?.local?.motionEvents ?? []).some((ev) =>
+          ev.confidence >= 0.65 && !ev.abruptFramingChange
+          // movimento com direção (golpe, corrida, câmera andando): explosão/clarão muda a imagem
+          // sem direção e virava um "congelado" em câmera lenta
+          && (ev.subjectMotion?.directionDeg !== null && ev.subjectMotion?.directionDeg !== undefined ? true : ev.cameraMotion !== 'unknown')
+          && Math.max(ev.speed ?? 0, ev.subjectMotion?.speed ?? 0) >= 0.06
+          && ev.startS < rampOut && ev.endS > slowFrom);
+        if (
+          totalUs > 0 && rampIn >= c.shot.startS + 0.02 && rampOut <= c.shot.endS - 0.02
+          && moving && !overlapsUsedInterval(c.assetId, rampIn, rampOut)
+        ) {
+          srcIn = rampIn;
+          speedKeyframes = variant.curve;
+          speedSourceSpanUs = Math.round(totalUs);
+          adaptiveSpeedReason = variant.slowFirst
+            ? 'câmera lenta no golpe e saída acelerada (rampa de velocidade)'
+            : 'rampa de velocidade: chega rápido e o golpe fica em câmera lenta na batida';
+          velocityRamps++;
+          lastVelocityRampS = sl.startS;
+          break;
+        }
+      }
+    }
+
+    // Cor de uma versão anterior só é reaproveitada se for a MESMA cena (ajuste feito para aquela
+    // imagem). Antes valia para qualquer plano no mesmo instante: um AMV em preto e branco (ou o
+    // acento P&B/color pop) contaminava todas as versões seguintes e a cor ia se acumulando.
+    const priorClip = project.clips.find((old) =>
       old.trackId === v1.id && old.origin === 'ai' && sl.startS * S >= old.timelineStartUs && sl.startS * S < old.timelineStartUs + old.durationUs,
-    )?.effects.filter((effect) => effect.effect === 'color' || effect.effect === 'vignette') ?? [];
+    );
+    const sameScene = !!priorClip && priorClip.assetId === c.ep.assetId
+      && Math.min(priorClip.sourceOutUs, us(c.shot.endS)) - Math.max(priorClip.sourceInUs, us(c.shot.startS)) > 0.5 * (priorClip.sourceOutUs - priorClip.sourceInUs);
+    // ajuste manual do usuário naquele trecho continua valendo; cor automática (look-*) nunca é herdada,
+    // e preto e branco antigo só se for exatamente a mesma cena
+    const priorGrade = priorClip
+      ? priorClip.effects.filter((effect) => (effect.effect === 'color' || effect.effect === 'vignette')
+        && !effect.id.startsWith('look-')
+        && (sameScene || !(effect.effect === 'color' && Number(effect.params.saturation ?? 1) < 0.3)))
+      : [];
     const effects: EffectInstance[] = !opts.useEffects ? [] : priorGrade.length
       ? priorGrade.map((effect) => ({ ...structuredClone(effect), id: newId('fx') }))
       : [...gradeFx(style.grade)];
@@ -2584,21 +3296,34 @@ function generateInner(project: Project, music: MusicInput, episodes: EpisodeInp
     }
     if (opts.useEffects && !priorGrade.length && !effects.some((effect) => effect.effect === 'color' || effect.effect === 'vignette')) {
       if (sl.isDrop || sl.energy >= 0.75) {
-        effects.push(fx('color', { brightness: 0, contrast: 1.06, saturation: 1.1 }));
+        // luta/superação: cor mais "de edição" no refrão/drop (as referências ficam ~30% mais saturadas)
+        const punchy = opts.style === 'hype' || opts.style === 'rapido' || opts.style === 'superacao';
+        effects.push(fx('color', { brightness: 0, contrast: punchy ? 1.09 : 1.06, saturation: punchy ? 1.16 : 1.1 }));
       } else if (sl.energy <= 0.3 && (style.id === 'emocional' || style.id === 'discurso')) {
         effects.push(fx('vignette', { strength: 0.16 }));
       }
     }
+    // Brilho (bloom) nas partes claras no refrão/drop de luta/superação, como nas edições de
+    // referência: só em plano de luz média (escuro não brilha; clarão estouraria o branco).
+    if (
+      opts.useEffects && (opts.style === 'hype' || opts.style === 'rapido' || opts.style === 'superacao')
+      && editorialDirection !== 'cinematic'
+      && (sl.isDrop || (/refr|drop/i.test(sl.section) && sl.energy >= 0.72))
+      && c.shot.brightness >= 0.26 && c.shot.brightness <= 0.78
+      && !c.shot.tags.includes('clarão') && !c.shot.tags.includes('escura')
+    ) {
+      effects.push(fx('bloom', { strength: sl.isDrop ? 0.5 : 0.38, radius: 16, threshold: 0.6 }));
+    }
     const fxOn = opts.useEffects && style.impactFx > 0 && sl.startS - lastImpactFxS >= 0.8;
     const hasVisualImpact = c.shot.tags.includes('impacto') || (visual?.confidence !== undefined && visual.confidence >= 0.55 && visual.action === 'combate');
     let impactLocalUs: number | null = null;
-    if (Number.isFinite(c.shot.peakS) && c.shot.peakS >= srcIn && c.shot.peakS <= srcIn + len * speed) {
+    if (Number.isFinite(c.shot.peakS) && c.shot.peakS >= srcIn && c.shot.peakS <= srcIn + (speedSourceSpanUs !== null ? speedSourceSpanUs / S : len * speed)) {
       const speedProbe = baseClip(v1.id, c.ep.assetId, sl.startS, len, srcIn, '', {
         speed,
         sourceOutUs: us(srcIn + len * speed),
         keyframes: speedKeyframes.length ? { speed: speedKeyframes } : {},
       });
-      if (speedKeyframes.length) speedProbe.sourceOutUs = speedProbe.sourceInUs + speedProbe.durationUs;
+      if (speedKeyframes.length) speedProbe.sourceOutUs = speedProbe.sourceInUs + (speedSourceSpanUs ?? speedProbe.durationUs);
       impactLocalUs = timelineLocalAtSource(speedProbe, us(c.shot.peakS));
     }
     // Recorte/punch-in de personagem SOMENTE quando há evidência visual confiável de personagem/rosto
@@ -2686,6 +3411,34 @@ function generateInner(project: Project, music: MusicInput, episodes: EpisodeInp
         effects.push(fx('rgb_split', { amount: 8, duration: Math.min(0.18, len) }));
       }
     }
+    // Clarão curto (2–3 quadros) no tempo 1 do refrão/drop, como nas edições de referência: marca
+    // o compasso forte sem virar pisca-pisca. Luta/impacto: a cada compasso; superação: a cada 2;
+    // os outros estilos: a cada 4.
+    const flashBars = opts.style === 'hype' || opts.style === 'rapido' ? 0.95
+      : opts.style === 'superacao' || editorialDirection === 'hype' ? 1.9 : 3.9;
+    const flashableShot = !c.shot.tags.includes('clarão') && c.shot.brightness < 0.8;
+    if (
+      fxOn && !sl.isDrop && editorialDirection !== 'cinematic' && style.impactFx >= 0.6
+      && /refr|drop/i.test(sl.section) && sl.energy >= 0.78 && onDownbeat(sl.startS)
+      && sl.startS - lastFlashS >= barS * flashBars
+      && !effects.some((effect) => effect.effect === 'flash')
+      && flashableShot
+    ) {
+      effects.unshift(fx('flash', { duration: 0.09, white: 1, strength: 0.7 }));
+      lastFlashS = sl.startS;
+    } else if (
+      // golpe sincronizado com a batida também ganha o "frame branco" das edições de referência,
+      // com espaço mínimo entre clarões (nunca mais de ~1,5 por segundo)
+      fxOn && !sl.isDrop && editorialDirection !== 'cinematic' && style.impactFx >= 0.7
+      && hit && hasVisualImpact && sl.energy >= 0.72
+      && sl.startS - lastFlashS >= Math.max(0.7, barS * 0.45)
+      && !effects.some((effect) => effect.effect === 'flash')
+      && flashableShot
+    ) {
+      effects.unshift(fx('flash', { duration: 0.07, white: 1, strength: 0.6 }));
+      lastFlashS = sl.startS;
+    }
+    if (effects.some((effect) => effect.effect === 'flash')) lastFlashS = Math.max(lastFlashS, sl.startS);
     if (effects.some((effect) => ['flash', 'shake', 'rgb_split'].includes(effect.effect)) || visualScaleKeyframes.length) lastImpactFxS = sl.startS;
     if (effects.some((effect) => effect.effect === 'shake')) lastShakeS = sl.startS;
     const previousVision = prev ? visionOf(prev.ep, prev.shot) : undefined;
@@ -2719,7 +3472,13 @@ function generateInner(project: Project, music: MusicInput, episodes: EpisodeInp
     const creativeDecision = opts.creativeSession?.solution.decisions.find(
       (d) => slotMidS >= d.startTime - 0.05 && slotMidS <= d.endTime + 0.05,
     );
+    const arcAct = arcActAt(slotIndex);
+    // corte seco de volta ao começo depois do gancho: um clarão marca o "rebobinar"
+    if (opts.useEffects && arcAct?.name === 'historia' && slotIndex === arcAct.from && !clipEffects.some((e) => e.effect === 'flash')) {
+      clipEffects.push(fx('flash', { duration: 0.16, white: 1, strength: 0.9 }));
+    }
     const why = [
+      arcAct ? `Arco da história: ${arcAct.label}` : null,
       creativeDecision ? `Direção (${opts.creativeSession!.plan.narrativeModelLabel}): ${creativeDecision.musicalRelationship}` : null,
       narrativeBeat ? `${narrativeRoleLabel(narrativeBeat.role)} (${narrativeBeat.section})` : null,
       sl.isDrop ? `Drop em ${fmt(sl.startS)}` : `${sl.section || 'trecho'} (energia ${sl.energy.toFixed(2)})`,
@@ -2773,12 +3532,15 @@ function generateInner(project: Project, music: MusicInput, episodes: EpisodeInp
     clip.sourceOutUs = clip.sourceInUs + Math.round(clip.durationUs * speed);
     if (speedKeyframes.length) {
       clip.keyframes.speed = speedKeyframes;
-      clip.sourceOutUs = clip.sourceInUs + clip.durationUs;
+      clip.sourceOutUs = clip.sourceInUs + (speedSourceSpanUs ?? clip.durationUs);
       speedRamps++;
     }
     // Push-in/pull-out cinematográfico em planos mais longos sem impacto (mantém a imagem viva
     // mesmo sem IA de visão externa, respeitando useEffects=false).
-    if (opts.useEffects && !visualScaleKeyframes.length && len >= 1.1 && !sl.isDrop) {
+    // plano parado (rosto falando, desenho segurado) também ganha o empurrão de câmera: sem ele,
+    // 0,7–1 s de quadro fixo parece vídeo travado
+    const stillShot = c.shot.motion < 0.12 && !speedKeyframes.length;
+    if (opts.useEffects && !visualScaleKeyframes.length && (len >= 1.1 || (stillShot && len >= 0.6)) && !sl.isDrop) {
       const strength = Math.min(0.065, 0.028 + len * 0.008);
       const out = slotIndex % 2 === 1;
       const from = out ? punchScale * (1 + strength) : punchScale;
@@ -2805,7 +3567,7 @@ function generateInner(project: Project, music: MusicInput, episodes: EpisodeInp
     }
     lastUsedSlot.set(c.id, slotIndex);
     const intervalsForAsset = usedIntervals.get(c.assetId) ?? [];
-    intervalsForAsset.push([srcIn, srcIn + srcLen]);
+    intervalsForAsset.push([srcIn, srcIn + (speedSourceSpanUs !== null ? speedSourceSpanUs / S : srcLen)]);
     usedIntervals.set(c.assetId, intervalsForAsset);
     // Mantém o mesmo histórico usado pelo planejador para justificar a escolha.
     selectedHistory.push(c);
@@ -2825,6 +3587,11 @@ function generateInner(project: Project, music: MusicInput, episodes: EpisodeInp
       streamIndex: streamFor(c.ep),
       palette: slotScenePalette,
       hasSubject: confirmedCharacter || hasLocalSubject,
+      // personagem provável mesmo sem análise visual: plano com fala/grito e sem clarão/escuridão
+      likelyCharacter: confirmedCharacter || hasLocalSubject
+        || ((c.shot.tags.includes('fala') || c.shot.tags.includes('grito')) && !c.shot.tags.includes('clarão') && c.shot.brightness >= 0.16),
+      faceShot: ['dialogue', 'reaction', 'contemplation', 'tension'].includes(visionOf(c.ep, c.shot)?.sceneType ?? currentLocal?.sceneType ?? '')
+        || ((c.shot.tags.includes('fala') || c.shot.tags.includes('grito')) && !c.shot.tags.includes('clarão')),
       transitionKind: transition?.transition ?? null,
       ...(sl.lyricCueKey ? { lyricCueKey: sl.lyricCueKey } : {}),
       ...(lyricMatch ? { lyricMatchScore: lyricMatch.score, lyricMatchReason: lyricMatch.reason } : {}),
@@ -2833,7 +3600,9 @@ function generateInner(project: Project, music: MusicInput, episodes: EpisodeInp
     prevSlot = sl;
     clipsMade++;
   }
-  if (rescuedSlots > 0) warnings.push(`${rescuedSlots} trecho(s) foram preenchidos com cenas de reserva; pode haver repetição ou salto narrativo. Revise esses cortes.`);
+  // reserva inédita (outra cena do episódio que cabe no corte) é escolha normal; só avisa quando
+  // a reserva teve de reaproveitar um trecho já usado
+  if (rescuedRepeats > 0) warnings.push(`${rescuedRepeats} trecho(s) precisaram reaproveitar cenas já usadas (faltou material novo que coubesse no corte). Revise esses cortes.`);
   if (darkRescuedSlots > 0) warnings.push(`${darkRescuedSlots} trecho(s) precisaram usar cenas muito escuras porque nenhum plano normal tinha duração suficiente.`);
   if (unfilledSlots > 0) warnings.push(`${unfilledSlots} trecho(s) continuaram sem cena: não havia plano com duração suficiente para preencher sem ultrapassar a fonte. Importe mais episódios ou reduza a duração.`);
   if (opts.hitSync !== false && hitSlots > 0 && syncedHits < hitSlots * 0.5) warnings.push(`Só ${syncedHits} de ${hitSlots} cortes fortes tiveram o golpe encaixado na batida (as cenas escolhidas têm o golpe longe do começo).`);
@@ -2944,6 +3713,15 @@ function generateInner(project: Project, music: MusicInput, episodes: EpisodeInp
   }
 
   // ---------------------------------------------------------------- falas + imagem (ou narração por cima dos cortes musicais)
+  // até 2 falas viram tipografia grande; a frase antes do drop primeiro
+  const impactBlocks = new Set<(typeof blocks)[number]>();
+  for (const b of [...blocks].sort((x, y) => Number(y.preDrop) - Number(x.preDrop) || x.atS - y.atS)) {
+    if (impactBlocks.size >= 2) break;
+    const st = speechCaptionText(b.ep, b.s, lang, opts);
+    if (!st) continue;
+    const shown = speechDisplayText(st, speechTranslation(b.ep, b.s, opts));
+    if (opts.speechVisualMode !== 'voiceover' && isImpactLine(shown, Math.max(b.s.impact, impactScore(st)), b.s.kind)) impactBlocks.add(b);
+  }
   for (const b of blocks) {
     const { ep, s } = b;
     const sourceText = speechCaptionText(ep, s, lang, opts);
@@ -2980,7 +3758,15 @@ function generateInner(project: Project, music: MusicInput, episodes: EpisodeInp
     }
     cmds.push({ type: 'clip.add', clip: baseClip(voice!.id, ep.assetId, b.atS, b.len, s.startS, reason, { confidence: blockSpeechConf, audio: { gainDb: voiceGainDb(b.preDrop ? 3 : 2, measuredVoiceLevel(ep, s)), fadeInUs: us(0.05), fadeOutUs: us(0.08), pitchSemitones: 0, pitchMode: 'preserve', streamIndex: streamFor(ep), voiceIsolation: opts.useEffects !== false, echoTail: Boolean(opts.useEffects !== false && b.preDrop) } }) });
     const speechPreset = resolveSpeechPreset(opts.lyricStyle, Boolean(opts.lyrics?.length));
-    if (opts.showText && opts.showSpeechCaptions !== false && text && sourceText && style.subtitles !== 'none') addCaptionPhrases(cmds, text.id, b.atS, b.len, sourceText, H, 'Legenda da fala', Math.max(s.impact, impactScore(sourceText)), subtitleTranslations, speechPreset, opts.useEffects, true);
+    if (opts.showText && opts.showSpeechCaptions !== false && text && sourceText && style.subtitles !== 'none') {
+      const shown = speechDisplayText(sourceText, subtitleTranslations);
+      const lineImpact = Math.max(s.impact, impactScore(sourceText));
+      if (opts.useEffects !== false && impactBlocks.has(b)) {
+        addImpactLine(cmds, text.id, b.atS, b.len, shown, H, lyricTypeSystem(style.id, opts.lyricStyle ?? 'lyrics-cinematic', Boolean(opts.autonomous)).display, opts.useEffects, sourceText, project.settings.width);
+      } else {
+        addCaptionPhrases(cmds, text.id, b.atS, b.len, sourceText, H, 'Legenda da fala', lineImpact, subtitleTranslations, speechPreset, opts.useEffects, true);
+      }
+    }
     if (visualSpeech) clipsMade++;
   }
 
@@ -2988,11 +3774,23 @@ function generateInner(project: Project, music: MusicInput, episodes: EpisodeInp
   if (opts.showText && text && opts.lyrics?.length && style.subtitles !== 'none') {
     const timedWordCueKeys = new Set(slots.filter((slot) => slot.word && slot.lyricCueKey).map((slot) => slot.lyricCueKey));
     const chosenLyricStyle = opts.lyricStyle ?? 'lyrics-cinematic';
+    const typeSystem = lyricTypeSystem(style.id, chosenLyricStyle, Boolean(opts.autonomous));
     const timelineBeats = m.beats.map((t) => t + beatOffsetS - range[0]).filter((t) => t >= 0 && t <= D);
     const cutAtTime = (timeS: number) =>
       cutsLog.find((cut) => timeS >= cut.startS && timeS < cut.startS + cut.len);
     const paletteAtTime = (timeS: number): SceneTypographyPalette | null =>
       cutAtTime(timeS)?.palette ?? null;
+    /** Paleta de um verso inteiro: a cor/posição da cena do meio, marcando se o verso passa sobre personagens. */
+    const paletteForSpan = (startS: number, endS: number): SceneTypographyPalette | null => {
+      const base = paletteAtTime((startS + endS) / 2);
+      if (!base) return null;
+      let covered = 0;
+      for (const cut of cutsLog) {
+        if (!cut.faceShot) continue;
+        covered += Math.max(0, Math.min(endS, cut.startS + cut.len) - Math.max(startS, cut.startS));
+      }
+      return { ...base, character: covered >= Math.max(0.2, (endS - startS) * 0.4) };
+    };
     // A palavra entra no MESMO quadro do corte (sem "pipoco" 1 quadro depois)
     const lyricFrameS = project.settings.fps.den / project.settings.fps.num;
     const cutStarts = cutsLog.map((cut) => cut.startS).sort((a, b) => a - b);
@@ -3001,14 +3799,6 @@ function generateInner(project: Project, music: MusicInput, episodes: EpisodeInp
       const near = cutStarts.find((c) => c <= t + 1e-6 && t - c <= lyricFrameS + 1e-6);
       return near ?? t;
     };
-    // Uma identidade tipográfica por seção musical: o estilo só muda quando a música muda
-    // (verso → subida → drop), nunca palavra a palavra dentro do mesmo verso.
-    const sectionKeyAt = (timeS: number) => {
-      const sec = sectionAt(m, range[0] + timeS);
-      return sec ? `${sec.label}@${sec.startS}` : 'none';
-    };
-    const sectionOrder = [...new Set(m.sections.filter((sec) => sec.endS > range[0] && sec.startS < range[1]).map((sec) => `${sec.label}@${sec.startS}`))];
-    const sectionStyleIndex = (timeS: number) => Math.max(0, sectionOrder.indexOf(sectionKeyAt(timeS)));
     const MAX_WORD_HOLD_S = 2.2;
     const MAX_LINE_HOLD_S = 5.5;
     for (const [cueIdx, cue] of layoutLyrics(opts.lyrics, range, blocks).entries()) {
@@ -3033,22 +3823,22 @@ function generateInner(project: Project, music: MusicInput, episodes: EpisodeInp
       let effectiveDisplayMode = opts.lyricDisplayMode ?? 'rhythmic-phrases';
       let effectiveCueStyle: LyricTypographyStyle = chosenLyricStyle;
       if (isDynamicTypo) {
-        const secIdx = sectionStyleIndex(cueMidS);
+        // Um só sistema tipográfico no AMV inteiro: a fonte de impacto nos trechos fortes e a de frase
+        // nos calmos. O que muda entre as seções é o ritmo, o tamanho e o brilho — não a família da fonte.
         if (cueNearDrop || cueEnergy >= 0.72 || cueRole === 'climax') {
           effectiveDisplayMode = 'kinetic-words';
-          // clímax: bloco sólido e pesado (lê em qualquer fundo); o vazado fica só no verso do drop
-          effectiveCueStyle = cueNearDrop ? 'anime-blend' : secIdx % 2 === 0 ? 'anime-impact' : 'anime-katana';
+          effectiveCueStyle = typeSystem.display;
         } else if (cueEnergy >= 0.45 || cueRole === 'build') {
           if (cueWordsCount <= 4 || cueImpact >= 0.68) {
             effectiveDisplayMode = 'kinetic-words';
-            effectiveCueStyle = secIdx % 2 === 0 ? 'anime-katana' : 'anime-neon';
+            effectiveCueStyle = typeSystem.display;
           } else {
             effectiveDisplayMode = 'rhythmic-phrases';
-            effectiveCueStyle = (activeCut?.palette?.brightness ?? 0.5) < 0.36 ? 'anime-neon' : 'anime-gold-epic';
+            effectiveCueStyle = typeSystem.phrase;
           }
         } else {
           effectiveDisplayMode = 'rhythmic-phrases';
-          effectiveCueStyle = cueRole === 'opening' || cueRole === 'ending' ? 'anime-gold-epic' : 'lyrics-cinematic';
+          effectiveCueStyle = typeSystem.phrase;
         }
       }
 
@@ -3088,7 +3878,7 @@ function generateInner(project: Project, music: MusicInput, episodes: EpisodeInp
             }
           }
 
-          const cuePalette = paletteAtTime(cueMidS);
+          const cuePalette = paletteForSpan(cue.startS, cue.endS);
           for (let i = 0; i < chunks.length; i++) {
             const cStart = snapToCut(boundaries[i]!);
             const cEnd = Math.min(i + 1 < chunks.length ? snapToCut(boundaries[i + 1]!) : boundaries[i + 1]!, cStart + MAX_WORD_HOLD_S);
@@ -3097,7 +3887,11 @@ function generateInner(project: Project, music: MusicInput, episodes: EpisodeInp
             const hasDrop = dropT !== null && cStart <= dropT + 0.15 && cEnd >= dropT - 0.15;
             const chunkMidS = (cStart + cEnd) / 2;
             const chunkCut = cutAtTime(chunkMidS);
-            void chunkCut;
+            // close de rosto bem no meio deste bloco: desce para o terço de baixo mesmo que o resto
+            // do verso fique no centro (letra nunca em cima dos olhos)
+            const chunkPalette: SceneTypographyPalette | null = cuePalette && chunkCut?.faceShot && !cuePalette.character
+              ? { ...cuePalette, character: true }
+              : cuePalette;
             const chunkPreset: LyricTypographyStyle = kineticPreset;
             const kineticReason = lyricSceneMatch ? `Palavra da letra · ${lyricSceneMatch.lyricMatchReason}` : 'Palavra da letra';
             cmds.push({
@@ -3117,8 +3911,9 @@ function generateInner(project: Project, music: MusicInput, episodes: EpisodeInp
                 undefined,
                 opts.useEffects,
                 false,
-                // mesma paleta/posição para o verso inteiro: a letra não "pula" de altura a cada palavra
-                cuePalette,
+                // mesma paleta/posição para o verso inteiro (a letra não "pula" de altura a cada
+                // palavra), exceto quando o bloco cai sobre um close de rosto
+                chunkPalette,
               ),
             });
           }
@@ -3149,78 +3944,174 @@ function generateInner(project: Project, music: MusicInput, episodes: EpisodeInp
           undefined,
           opts.useEffects,
           false,
-          paletteAtTime(cueMidS),
+          paletteForSpan(cue.startS, cue.endS),
         ),
       });
     }
     const omitted = opts.lyrics.filter((cue) => cue.endS > range[0] && cue.startS < range[1] && blocks.some((block) => cue.startS - range[0] < block.atS + block.len && cue.endS - range[0] > block.atS)).length;
     if (omitted) warnings.push(`${omitted} verso(s) foram divididos ou omitidos apenas durante falas para evitar sobreposição de textos.`);
+  }
 
-    // Depth Cutout em V2: destaca o personagem na frente da letra gigante no Drop e nos picos de impacto da música
-    if (opts.depthCutoutOnDrop && opts.useEffects !== false && v2) {
-      const anchorMomentsS: number[] = [];
-      if (dropT !== null) anchorMomentsS.push(dropT);
-      for (const cut of [...cutsLog].sort((a, b) => (b.energy + b.intensity) - (a.energy + a.intensity))) {
-        if (anchorMomentsS.length >= 4) break;
-        if (!cut.hasSubject && cut.energy < 0.78) continue;
-        if (anchorMomentsS.some((t) => Math.abs(t - cut.startS) < 4.5)) continue;
-        anchorMomentsS.push(cut.startS);
+  // Destaque do personagem em V2 (recorte por IA): no drop e nos picos da música.
+  // Com letra: a palavra passa ATRÁS do personagem. Sem letra: só o personagem fica colorido e o
+  // fundo vira preto e branco (color pop) — o P&B como ênfase, não como cor do vídeo inteiro.
+  if (opts.depthCutoutOnDrop && opts.useEffects !== false && v2) {
+    const anchorMomentsS: number[] = [];
+    if (dropT !== null) anchorMomentsS.push(dropT);
+    // planos com personagem e tempo de tela para o destaque "respirar" (≥ 0,75 s) vêm primeiro
+    const holdable = (cut: (typeof cutsLog)[number]) => cut.len >= 0.75 && cut.len <= 2.4;
+    const ranked = [...cutsLog].sort((a, b) =>
+      (Number(holdable(b) && b.likelyCharacter) - Number(holdable(a) && a.likelyCharacter))
+      || (b.energy + b.intensity) - (a.energy + a.intensity));
+    for (const cut of ranked) {
+      if (anchorMomentsS.length >= 6) break;
+      if (!cut.likelyCharacter && cut.energy < 0.78) continue;
+      if (anchorMomentsS.some((t) => Math.abs(t - cut.startS) < Math.max(4.5, D / 8))) continue;
+      anchorMomentsS.push(cut.startS);
+    }
+    const placedV2Ranges: Array<[number, number]> = [];
+    let colorPops = 0;
+    // Título gigante atrás do personagem (assinatura das edições de referência): no drop, a palavra
+    // do usuário ou a palavra forte da fala de impacto, com o personagem recortado na frente.
+    if (opts.showText && text) {
+      const titleWords: string[] = [];
+      const userTitle = cleanTitleText(opts.titleText);
+      if (userTitle) titleWords.push(userTitle);
+      for (const b of [...impactBlocks].sort((x, y) => Number(y.preDrop) - Number(x.preDrop))) {
+        const st = speechCaptionText(b.ep, b.s, lang, opts);
+        const w = st ? titleWordFromLine(speechDisplayText(st, speechTranslation(b.ep, b.s, opts))) : null;
+        if (w && !titleWords.includes(w)) titleWords.push(w);
       }
-      const placedV2Ranges: Array<[number, number]> = [];
-      for (const [momentIdx, momentS] of anchorMomentsS.entries()) {
+      const titleMoments = [dropT, ...anchorMomentsS.filter((t) => t !== dropT)].filter((t): t is number => t !== null).slice(0, D >= 75 ? 2 : 1);
+      const displayFont = typographyLook(lyricTypeSystem(style.id, opts.lyricStyle ?? 'lyrics-cinematic', Boolean(opts.autonomous)).display, { word: true, climax: true, useEffects: true, scenePalette: null }).font;
+      let wordIdx = 0;
+      for (const momentS of titleMoments) {
+        if (!text || wordIdx >= titleWords.length) break;
+        const word = titleWords[wordIdx]!;
         const momentUs = us(momentS);
-        const momentEndUs = momentUs + us(0.75);
-        const v1TargetCmd = cmds.find(
-          (cmd): cmd is Extract<Command, { type: 'clip.add' }> =>
-            cmd.type === 'clip.add'
-            && cmd.clip.trackId === v1.id
-            && Boolean(cmd.clip.assetId)
-            && cmd.clip.timelineStartUs <= momentUs + 50_000
-            && cmd.clip.timelineStartUs + cmd.clip.durationUs > momentUs + 120_000,
-        );
-        const lyricCmdsAtMoment = cmds.filter(
-          (cmd): cmd is Extract<Command, { type: 'clip.add' }> =>
-            cmd.type === 'clip.add'
-            && cmd.clip.trackId === text.id
-            && Boolean(cmd.clip.text)
-            && /letra da música|palavra da letra/i.test(cmd.clip.reason ?? '')
-            && cmd.clip.timelineStartUs < momentEndUs
-            && cmd.clip.timelineStartUs + cmd.clip.durationUs > momentUs,
-        );
-        if (!v1TargetCmd || lyricCmdsAtMoment.length === 0) continue;
-        const base = v1TargetCmd.clip;
-        const cutDurUs = Math.min(base.durationUs, us(0.72));
+        const eligible = cmds.filter((cmd): cmd is Extract<Command, { type: 'clip.add' }> => {
+          if (cmd.type !== 'clip.add' || cmd.clip.trackId !== v1.id || !cmd.clip.assetId) return false;
+          const c0 = cmd.clip.timelineStartUs;
+          if (c0 < momentUs - 50_000 || c0 > momentUs + us(6)) return false;
+          if (cmd.clip.durationUs < 650_000 || cmd.clip.durationUs > 2_600_000 || /^Fala/.test(cmd.clip.reason ?? '')) return false;
+          const log = cutsLog.find((cut) => Math.abs(cut.startS * S - c0) < 2_000);
+          if (!log?.likelyCharacter) return false;
+          const c1 = c0 + cmd.clip.durationUs;
+          // nada de texto por cima: fala de impacto, legenda ou letra no mesmo instante
+          return !cmds.some((other) => other.type === 'clip.add' && other.clip.trackId === text.id
+            && other.clip.timelineStartUs < c1 && other.clip.timelineStartUs + other.clip.durationUs > c0);
+        });
+        // o recorte precisa de UM personagem claro na frente do título: rosto/personagem confirmado,
+        // plano nem escuro nem estourado, perto do drop
+        const titleScore = (clip: Clip) => {
+          const log = cutsLog.find((cut) => Math.abs(cut.startS * S - clip.timelineStartUs) < 2_000);
+          const bright = log?.palette?.brightness ?? 0.4;
+          return (log?.faceShot ? 2 : 0) + (log?.hasSubject ? 1.5 : 0)
+            + (bright >= 0.28 && bright <= 0.78 ? 0.8 : 0)
+            + Math.min(1, clip.durationUs / 1_200_000) * 0.5
+            - Math.max(0, (clip.timelineStartUs - momentUs) / S) * 0.15;
+        };
+        const target = eligible.sort((a, b) => titleScore(b.clip) - titleScore(a.clip))[0];
+        if (!target) continue;
+        const base = target.clip;
         const v2Start = base.timelineStartUs;
-        const v2End = v2Start + cutDurUs;
+        const v2End = v2Start + base.durationUs;
         if (placedV2Ranges.some(([a, b]) => v2Start < b && v2End > a)) continue;
         placedV2Ranges.push([v2Start, v2End]);
-        for (const lc of lyricCmdsAtMoment) {
-          lc.clip.text = { ...lc.clip.text!, behindCutout: true };
-        }
-        const maskKind: Clip['mask'] = momentIdx % 2 === 1 && (opts.autonomous || chosenLyricStyle === 'anime-katana')
-          ? 'manga-slash'
-          : 'subject-focus';
-        const v2Clip = baseClip(
-          v2.id,
-          base.assetId,
-          v2Start / S,
-          cutDurUs / S,
-          base.sourceInUs / S,
-          momentS === dropT
-            ? 'Destaque de personagem em V2 no drop (letra passando atrás)'
-            : 'Recorte de profundidade em V2 (letra mesclada atrás do personagem)',
-          {
+        const palette = cutsLog.find((cut) => Math.abs(cut.startS * S - v2Start) < 2_000)?.palette ?? null;
+        cmds.push({ type: 'clip.add', clip: titleBehindClip(text.id, v2Start / S, base.durationUs / S, word, project.settings.width, H, displayFont, palette?.accent ?? null) });
+        cmds.push({
+          type: 'clip.add',
+          clip: baseClip(v2.id, base.assetId, v2Start / S, base.durationUs / S, base.sourceInUs / S, `Personagem na frente do título "${word}" (recorte em V2)`, {
             speed: base.speed,
-            sourceOutUs: base.sourceInUs + Math.round(cutDurUs * base.speed),
-            mask: maskKind,
+            sourceOutUs: base.sourceOutUs,
+            mask: 'subject-focus',
             audio: { ...base.audio, gainDb: -60 },
-            effects: base.effects.filter((fx) => fx.effect === 'color'),
+            effects: base.effects.filter((fx) => fx.effect === 'color' && Number(fx.params.saturation ?? 1) >= 0.5),
             transform: { ...base.transform },
             keyframes: { ...base.keyframes },
-          },
-        );
-        cmds.push({ type: 'clip.add', clip: v2Clip });
+          }),
+        });
+        wordIdx++;
+        // o drop já tem o destaque do título: sem color pop logo em seguida
+        for (let k = anchorMomentsS.length - 1; k >= 0; k--) {
+          if (Math.abs(anchorMomentsS[k]! - momentS) < 4.5) anchorMomentsS.splice(k, 1);
+        }
       }
+    }
+    for (const [momentIdx, momentS] of anchorMomentsS.entries()) {
+      if (placedV2Ranges.length >= 3) break;
+      const momentUs = us(momentS);
+      const momentEndUs = momentUs + us(0.75);
+      const v1TargetCmd = cmds.find(
+        (cmd): cmd is Extract<Command, { type: 'clip.add' }> =>
+          cmd.type === 'clip.add'
+          && cmd.clip.trackId === v1.id
+          && Boolean(cmd.clip.assetId)
+          && cmd.clip.timelineStartUs <= momentUs + 50_000
+          && cmd.clip.timelineStartUs + cmd.clip.durationUs > momentUs + 120_000,
+      );
+      const lyricCmdsAtMoment = text ? cmds.filter(
+        (cmd): cmd is Extract<Command, { type: 'clip.add' }> =>
+          cmd.type === 'clip.add'
+          && cmd.clip.trackId === text.id
+          && Boolean(cmd.clip.text)
+          && /letra da música|palavra da letra/i.test(cmd.clip.reason ?? '')
+          && cmd.clip.timelineStartUs < momentEndUs
+          && cmd.clip.timelineStartUs + cmd.clip.durationUs > momentUs,
+      ) : [];
+      if (!v1TargetCmd || /^Fala/.test(v1TargetCmd.clip.reason ?? '')) continue;
+      let base = v1TargetCmd.clip;
+      const colorPop = lyricCmdsAtMoment.length === 0;
+      // o recorte precisa de um personagem na tela: clarão/explosão no drop não tem o que recortar,
+      // então o destaque vai para o primeiro plano com personagem logo depois (até 2 s)
+      const logFor = (clip: Clip) => cutsLog.find((cut) => Math.abs(cut.startS * S - clip.timelineStartUs) < 2_000);
+      if (colorPop && !logFor(base)?.likelyCharacter) {
+        const next = cmds.find((cmd): cmd is Extract<Command, { type: 'clip.add' }> =>
+          cmd.type === 'clip.add' && cmd.clip.trackId === v1.id && Boolean(cmd.clip.assetId)
+          && cmd.clip.timelineStartUs > base.timelineStartUs && cmd.clip.timelineStartUs <= base.timelineStartUs + 2 * S
+          && Boolean(logFor(cmd.clip)?.likelyCharacter) && !/^Fala/.test(cmd.clip.reason ?? ''));
+        if (!next) continue;
+        base = next.clip;
+      }
+      // no drop o color pop pode ser um golpe curto (1 batida); fora dele precisa de tempo de tela
+      const minPopUs = momentS === dropT ? 350_000 : 750_000;
+      if (colorPop && (base.durationUs < minPopUs || base.durationUs > 2_400_000 || colorPops >= 3)) continue;
+      const cutDurUs = colorPop ? base.durationUs : Math.min(base.durationUs, us(0.72));
+      const v2Start = base.timelineStartUs;
+      const v2End = v2Start + cutDurUs;
+      if (placedV2Ranges.some(([a, b]) => v2Start < b && v2End > a)) continue;
+      placedV2Ranges.push([v2Start, v2End]);
+      for (const lc of lyricCmdsAtMoment) {
+        lc.clip.text = { ...lc.clip.text!, behindCutout: true };
+      }
+      if (colorPop) colorPops++;
+      const maskKind: Clip['mask'] = !colorPop && momentIdx % 2 === 1 && (opts.autonomous || opts.lyricStyle === 'anime-katana')
+        ? 'manga-slash'
+        : 'subject-focus';
+      const v2Clip = baseClip(
+        v2.id,
+        base.assetId,
+        v2Start / S,
+        cutDurUs / S,
+        base.sourceInUs / S,
+        colorPop
+          ? `${COLOR_POP_REASON}${momentS === dropT ? ' no drop' : ' no pico da música'}`
+          : momentS === dropT
+            ? 'Destaque de personagem em V2 no drop (letra passando atrás)'
+            : 'Recorte de profundidade em V2 (letra mesclada atrás do personagem)',
+        {
+          speed: base.speed,
+          sourceOutUs: base.sourceInUs + Math.round(cutDurUs * base.speed),
+          mask: maskKind,
+          audio: { ...base.audio, gainDb: -60 },
+          // o personagem recortado mantém a cor (nunca herda P&B do plano de baixo)
+          effects: base.effects.filter((fx) => fx.effect === 'color' && Number(fx.params.saturation ?? 1) >= 0.5),
+          transform: { ...base.transform },
+          keyframes: { ...base.keyframes },
+        },
+      );
+      cmds.push({ type: 'clip.add', clip: v2Clip });
     }
   }
 

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { shotKey, type EpisodeAnalysis, type MusicAnalysis, type Shot } from '@amv/analysis';
 import { applyCommand, ClipSchema, clipEndUs, createProject, evaluateKeyframes, findOverlaps, type Asset, type Clip, type Project } from '@amv/project';
 import { chooseMusicRange, generateAmv, lyricCueKey, makeSlots, recommendStyle, styleDef, type EpisodeInput, type GenerateOptions, type MusicInput, voiceGainDb, scoreSpeechCandidate } from '../src/index.js';
+import { cleanTitleText, TITLE_BEHIND_REASON, titleWordFromLine } from '../src/index.js';
 
 const S = 1_000_000;
 
@@ -52,7 +53,8 @@ function project(): Project {
 }
 
 // testes legados rodam no modo misturar (o comportamento de antes das lutas)
-const base: GenerateOptions = { style: 'hype', intensity: 2, durationS: 60, musicStartS: null, useSpeech: true, useEffects: true, showText: true, seed: 1, focus: 'mix', hitSync: false };
+// trecho fixo (o do drop a 40%): estes testes conferem efeitos, letras e falas, não a escolha do trecho
+const base: GenerateOptions = { style: 'hype', intensity: 2, durationS: 60, musicStartS: 16, useSpeech: true, useEffects: true, showText: true, seed: 1, focus: 'mix', hitSync: false };
 
 function run(opts: Partial<GenerateOptions> = {}, p = project()) {
   const r = generateAmv(p, music(), [episode('ep1', 150, 3), episode('ep2', 150, 51)], { ...base, ...opts });
@@ -335,7 +337,8 @@ describe('gerar AMV — hype', () => {
     expect(voiceClips[0]!.audio.streamIndex).toBe(1);
     expect(result.warnings.some((warning) => warning.includes('Nenhuma fala marcante'))).toBe(false);
     const textTrackId = p.tracks.find((track) => track.kind === 'text')!.id;
-    expect(result.commands.some((command) => command.type === 'clip.add' && command.clip.trackId === textTrackId && command.clip.text?.text === 'Eu não vou desistir!')).toBe(true);
+    const shownText = result.commands.flatMap((command) => (command.type === 'clip.add' && command.clip.trackId === textTrackId ? [command.clip.text?.text ?? ''] : [])).join(' ').toLowerCase();
+    expect(shownText).toContain('eu não vou desistir!');
   });
 
   it('monta vídeo inteiro, sem sobreposição, na batida, com motivo em cada clipe', () => {
@@ -404,7 +407,9 @@ describe('gerar AMV — hype', () => {
     const m = on('Música')[0]!;
     expect(m.keyframes['audio.gainDb']!.map((k) => k.value)).toEqual([0, -16, -16, 0]);
     expect(m.audio.duckingMode).toBe('manual');
-    expect(on('Legendas').map((c) => c.text?.text).join(' ')).toContain('Eu não vou desistir!');
+    // a frase antes do drop vira fala de impacto (tipografia grande, palavra por palavra)
+    expect(on('Legendas').map((c) => c.text?.text).join(' ').toLowerCase()).toContain('eu não vou desistir!');
+    expect(on('Legendas').some((c) => c.reason?.startsWith('Fala de impacto'))).toBe(true);
     expect(r.summary.speech).toBe('Eu não vou desistir!');
   });
 
@@ -460,9 +465,14 @@ describe('gerar AMV — hype', () => {
 describe('outros estilos', () => {
   it('aumenta a tipografia de falas mais impactantes', () => {
     const { on } = run({ style: 'hype', voiceMoments: 3 });
+    const impactLines = on('Legendas').filter((clip) => clip.reason?.startsWith('Fala de impacto'));
     const speechCaptions = on('Legendas').filter((clip) => clip.reason === 'Legenda da fala');
-    expect(speechCaptions.length).toBeGreaterThan(0);
-    expect(Math.max(...speechCaptions.map((clip) => clip.text!.size))).toBeGreaterThan(Math.min(...speechCaptions.map((clip) => clip.text!.size)));
+    expect(impactLines.length).toBeGreaterThan(0);
+    expect(impactLines.length + speechCaptions.length).toBeGreaterThan(1);
+    // a fala de impacto é bem maior que a legenda comum (e nunca há mais de 2 frases assim)
+    const captionSize = speechCaptions.length ? Math.max(...speechCaptions.map((clip) => clip.text!.size)) : 0.05 * 1080;
+    expect(Math.min(...impactLines.map((clip) => clip.text!.size))).toBeGreaterThan(captionSize * 1.3);
+    expect(new Set(impactLines.map((clip) => clip.reason)).size).toBeLessThanOrEqual(2);
   });
 
   it('emocional: poucos cortes longos e não inventa dissolves sem evidência visual', () => {
@@ -547,8 +557,9 @@ describe('outros estilos', () => {
     const captions = on('Legendas').filter((clip) => clip.reason === 'Letra da música');
     expect(captions).toHaveLength(1);
     expect(captions[0]!.timelineStartUs).toBe(Math.round(14.04 * S));
-    expect(captions.every((clip) => clip.text?.animationIn === 'pop' && clip.text.animationOut === 'fade')).toBe(true);
-    expect(captions.every((clip) => clip.text?.color === '#fff0a6')).toBe(true);
+    // verso: entra com desfoque suave e sai em fade; letra branca, o destaque é a cor da palavra cantada
+    expect(captions.every((clip) => clip.text?.animationIn === 'blur' && clip.text.animationOut === 'fade')).toBe(true);
+    expect(captions.every((clip) => clip.text?.color === '#ffffff' && clip.text.fillStyle === 'solid' && !clip.text.heroWord)).toBe(true);
     expect(captions[0]?.text?.text).toBe(lyrics[0]!.text);
     expect(captions[0]?.text?.timingPrecision).toBe('segment');
   });
@@ -609,7 +620,9 @@ describe('outros estilos', () => {
     const letter = run({ style: 'letra', lyrics, useSpeech: false });
     const dropWord = letter.on('Legendas').find((clip) => clip.timelineStartUs === 24 * S)!;
     expect(dropWord.text?.text).toBe('RISE');
-    expect(dropWord.text?.color).toBe('#fff0a6');
+    // a palavra do drop se destaca por brilho e seção de clímax (não por trocar a cor da letra)
+    expect(dropWord.text?.section).toBe('climax');
+    expect(dropWord.text?.glowIntensity).toBeGreaterThan(0);
     expect(dropWord.text?.animationIn).toBe('pop');
     expect(dropWord.text?.animationOut).toBe('fade');
   });
@@ -631,7 +644,11 @@ describe('outros estilos', () => {
       clipEndUs(on('Vozes').at(-1)!) + 250_000,
       0,
     )).toBe(0);
-    expect(on('V1').every((c) => c.effects.some((e) => e.effect === 'color' && e.params.saturation === 0))).toBe(true);
+    // preto e branco deixou de ser a cor do vídeo inteiro: cor de cinema, P&B só como acento curto
+    const v1 = on('V1');
+    expect(v1.every((c) => c.effects.some((e) => e.effect === 'color' && e.params.saturation === 0.9))).toBe(true);
+    const grayUs = v1.filter((c) => c.effects.some((e) => e.effect === 'color' && e.params.saturation === 0)).reduce((sum, c) => sum + c.durationUs, 0);
+    expect(grayUs / v1.reduce((sum, c) => sum + c.durationUs, 0)).toBeLessThanOrEqual(0.15);
     expect(on('Legendas').every((c) => c.text?.timingPrecision === 'segment' && c.text.background === 'none')).toBe(true);
   });
 });
@@ -787,12 +804,15 @@ describe('melhorias avançadas de AMV', () => {
     const textClips = res.commands.flatMap((c) =>
       c.type === 'clip.add' && c.clip.trackId === textTrackId ? [c.clip] : [],
     );
-    const speechCaption = textClips.find((c) => c.reason?.includes('Legenda da fala'));
-    expect(speechCaption).toBeDefined();
-    expect(speechCaption?.text?.text).toBe('Eu jamais vou me render!');
-    expect(speechCaption?.text?.translations.pt).toBe('Eu jamais vou me render!');
-    expect(speechCaption?.text?.gradientStartColor).toBeDefined();
-    expect(speechCaption?.text?.glowIntensity).toBeGreaterThan(0);
+    // o grito antes do drop vira fala de impacto: em português, grande, na fonte de impacto do AMV,
+    // no terço de baixo (o rosto fica livre), palavra por palavra
+    const impact = textClips.filter((c) => c.reason?.startsWith('Fala de impacto'));
+    expect(impact.length).toBeGreaterThan(1);
+    expect(impact.map((c) => c.text?.text).join(' ')).toBe('EU JAMAIS VOU ME RENDER!');
+    expect(impact[0]!.text?.font).toBe('Anton');
+    expect(impact[0]!.text?.glowIntensity).toBeGreaterThan(0);
+    expect(impact[0]!.transform.y).toBeGreaterThan(p.settings.height * 0.15);
+    expect(impact[0]!.transform.y).toBeLessThan(p.settings.height * 0.4);
   });
 
   it('exibe a tradução automática da fala no idioma solicitado e preserva o original', () => {
@@ -1014,7 +1034,7 @@ describe('integração das melhorias do patch', () => {
     const out = applyCommand(p, { type: 'batch', commands: r.commands }).project;
     const textTrack = out.tracks.find((t) => t.kind === 'text')!;
     const captions = out.clips.filter((c) => c.trackId === textTrack.id);
-    expect(captions.some((c) => c.text?.text === 'Eu vou superar meus limites!')).toBe(true);
+    expect(captions.map((c) => c.text?.text).join(' ').toLowerCase()).toContain('eu vou superar meus limites!');
   });
 
   it('filtro de personagem e luta escolhida à mão nunca misturam falas de outro personagem ou outra luta', () => {
@@ -1117,7 +1137,8 @@ describe('integração das melhorias do patch', () => {
     const textTrack = out.tracks.find((t) => t.kind === 'text')!;
     const captions = out.clips.filter((c) => c.trackId === textTrack.id);
     expect(captions).toHaveLength(2);
-    expect(captions.every((c) => c.text?.text === c.text?.text.toUpperCase() && c.text?.highlightColor === '#ff5364')).toBe(true);
+    // o estilo da letra (anime-impact) não invade a fala: fala continua legenda limpa no rodapé
+    expect(captions.every((c) => c.text?.font === 'Manrope Variable' && (c.transform.y ?? 0) > p.settings.height * 0.3 && c.text.fillStyle === 'solid')).toBe(true);
   });
 
   it('episódio longo com lutas e falas não cai automaticamente no estilo discurso', () => {
@@ -1209,7 +1230,7 @@ describe('integração das melhorias do patch', () => {
     expect(v1.some((c) => c.reason?.includes('Fala marcante') || c.reason?.includes('Fala intercalada'))).toBe(false);
     expect(voices.some((v) => v.timelineStartUs / S >= r.summary.drop!)).toBe(true);
     expect(captions).toHaveLength(3);
-    expect(captions.every((c) => c.text?.timingPrecision === 'word' && (c.text.wordTimings?.length ?? 0) >= 3 && c.text.wordAnimation === 'pop')).toBe(true);
+    expect(captions.every((c) => c.text?.timingPrecision === 'word' && (c.text.wordTimings?.length ?? 0) >= 3 && c.text.wordAnimation === 'highlight' && c.text.font === 'Manrope Variable')).toBe(true);
   });
 
   it('diferencia visualmente letra da música e legenda de fala quando ambas aparecem no mesmo AMV', () => {
@@ -1251,7 +1272,8 @@ describe('integração das melhorias do patch', () => {
     // Fala e letra devem ter posição vertical, fonte, itálico e cor distintos (sem caixa preta feia)
     expect(speechClip!.transform.y).not.toBe(lyricClip!.transform.y);
     expect(speechClip!.text?.font).not.toBe(lyricClip!.text?.font);
-    expect(speechClip!.text?.italic).toBe(true);
+    expect(speechClip!.text?.font).toBe('Manrope Variable');
+    expect(speechClip!.transform.y).toBeGreaterThan(lyricClip!.transform.y);
     expect(lyricClip!.text?.italic).toBe(false);
     expect(lyricClip!.text?.background).toBe('none');
   });
@@ -1434,8 +1456,9 @@ describe('integração das melhorias do patch', () => {
     expect(speechCap?.text?.background).toBe('none');
 
     const lyricCap = out.clips.find((c) => c.trackId === textTrack.id && /letra da música/i.test(c.reason ?? ''));
-    expect(lyricCap?.blendMode).toBe('difference');
-    expect(lyricCap?.text?.fillStyle).toBe('hollow');
+    // "mesclado com o vídeo" sem vazado/negativo ilegível: em cena clara fica sólido e normal
+    expect(lyricCap?.blendMode).toBe('normal');
+    expect(lyricCap?.text?.fillStyle).toBe('solid');
     expect(lyricCap?.text?.glowColor).not.toBe('#ffffff'); // sincronizou com o laranja dominante da cena
 
     const sfxClips = out.clips.filter((c) => c.trackId === sfxTrack.id);
@@ -1443,5 +1466,64 @@ describe('integração das melhorias do patch', () => {
     expect(sfxClips.some((c) => c.assetId === 'sfx-hit' || c.assetId === 'sfx-clash')).toBe(true);
     const animeHitBursts = out.clips.filter((c) => c.trackId === voiceTrack.id && c.label === 'Golpe anime');
     expect(animeHitBursts.length).toBeGreaterThan(0);
+  });
+});
+
+describe('título gigante atrás do personagem (referências de edição)', () => {
+  const withCharacters = (id: string, seed: number): EpisodeInput => {
+    const ep = episode(id, 150, seed);
+    ep.vision = {
+      version: 'v2',
+      model: 'teste',
+      shots: Object.fromEntries(ep.analysis.shots.map((shot) => [
+        shotKey(shot.startS),
+        { characters: ['Personagem A'], fight: true, note: 'Ataque', action: 'combate', confidence: 0.9 },
+      ])),
+    };
+    return ep;
+  };
+  const gen = (opts: Partial<GenerateOptions>) => {
+    const p = project();
+    const r = generateAmv(p, music(), [withCharacters('ep1', 3), withCharacters('ep2', 51)], { ...base, depthCutoutOnDrop: true, ...opts });
+    const out = applyCommand(p, { type: 'batch', commands: r.commands }).project;
+    return { p, r, out };
+  };
+
+  it('no drop, a palavra do usuário fica entre o vídeo e o personagem recortado (V1 → título → V2)', () => {
+    const { p, r, out } = gen({ titleText: 'asta' });
+    const titles = out.clips.filter((c) => c.reason?.startsWith(TITLE_BEHIND_REASON));
+    expect(titles.length).toBe(1);
+    const t = titles[0]!;
+    expect(t.text?.text).toBe('ASTA');
+    expect(t.text?.behindCutout).toBe(true);
+    expect(t.text!.size).toBeGreaterThan(p.settings.height * 0.3);
+    const v2 = out.tracks.find((tr) => tr.name === 'V2')!.id;
+    const layer = out.clips.find((c) => c.trackId === v2 && c.timelineStartUs === t.timelineStartUs);
+    expect(layer?.mask).toBe('subject-focus');
+    expect(layer?.durationUs).toBe(t.durationUs);
+    expect(t.timelineStartUs / S).toBeGreaterThanOrEqual(r.summary.drop! - 0.06);
+    expect(t.timelineStartUs / S).toBeLessThanOrEqual(r.summary.drop! + 4.5);
+    expect(t.durationUs).toBeGreaterThanOrEqual(700_000);
+    // nada de outro texto por cima do título
+    const others = out.clips.filter((c) => c.text && c.id !== t.id && c.timelineStartUs < t.timelineStartUs + t.durationUs && c.timelineStartUs + c.durationUs > t.timelineStartUs);
+    expect(others).toEqual([]);
+  });
+
+  it('sem palavra do usuário, usa a palavra forte da fala de impacto; sem fala, não inventa título', () => {
+    const { out } = gen({});
+    const title = out.clips.find((c) => c.reason?.startsWith(TITLE_BEHIND_REASON));
+    expect(title?.text?.text).toBe('DESISTIR');
+    const silent = gen({ useSpeech: false }).out.clips.filter((c) => c.reason?.startsWith(TITLE_BEHIND_REASON));
+    expect(silent).toEqual([]);
+  });
+
+  it('escolhe a palavra de conteúdo que fecha o grito', () => {
+    expect(titleWordFromLine("But that's called fear!")).toBe('FEAR');
+    expect(titleWordFromLine('Eu jamais vou me render!')).toBe('RENDER');
+    expect(titleWordFromLine('What the hell are you?!')).toBeNull();
+    expect(titleWordFromLine('Vamos!')).toBeNull();
+    expect(cleanTitleText('  asta  ')).toBe('ASTA');
+    expect(cleanTitleText('black clover forever')).toBe('BLACK CLOVER');
+    expect(cleanTitleText('')).toBeNull();
   });
 });

@@ -8,7 +8,7 @@
  */
 import type { Clip } from './schema.js';
 
-export type EffectId = 'zoom' | 'shake' | 'flash' | 'fade_in' | 'fade_out' | 'blur' | 'color' | 'rgb_split' | 'vignette';
+export type EffectId = 'zoom' | 'shake' | 'flash' | 'fade_in' | 'fade_out' | 'blur' | 'color' | 'rgb_split' | 'vignette' | 'bloom';
 export type TransitionId = 'dissolve' | 'dip_black' | 'dip_white' | 'flash' | 'whip_pan' | 'zoom_through' | 'match_cut' | 'cut_on_action';
 export type TransitionCurve = 'linear' | 'ease-in' | 'ease-out' | 'ease-in-out';
 
@@ -66,15 +66,24 @@ export interface ColorGrade {
   shadows: number;
   midtones: number;
   highlights: number;
+  /** Tinta de uma cor só (0..1): a imagem vira preto → cor → branco no matiz `monoHue`. */
+  mono: number;
+  /** Matiz da tinta, em graus (0 vermelho, 120 verde, 220 azul). */
+  monoHue: number;
 }
 
 export function aggregateColorGrade(effects: Clip['effects']): ColorGrade {
   const grade: ColorGrade = {
     brightness: 0, contrast: 1, saturation: 1, exposure: 0, temperature: 0, tint: 0, hue: 0,
-    shadows: 0, midtones: 0, highlights: 0,
+    shadows: 0, midtones: 0, highlights: 0, mono: 0, monoHue: 0,
   };
   for (const effect of effects) {
     if (!effect.enabled || effect.effect !== 'color') continue;
+    const mono = Math.max(0, Math.min(1, param(effect, 'mono')));
+    if (mono > grade.mono) {
+      grade.mono = mono;
+      grade.monoHue = param(effect, 'monoHue');
+    }
     grade.brightness += param(effect, 'brightness');
     grade.contrast *= param(effect, 'contrast');
     grade.saturation *= param(effect, 'saturation');
@@ -92,7 +101,19 @@ export function aggregateColorGrade(effects: Clip['effects']): ColorGrade {
 export function isColorGradeNeutral(grade: ColorGrade): boolean {
   return grade.brightness === 0 && grade.contrast === 1 && grade.saturation === 1 && grade.exposure === 0
     && grade.temperature === 0 && grade.tint === 0 && grade.hue === 0 && grade.shadows === 0
-    && grade.midtones === 0 && grade.highlights === 0;
+    && grade.midtones === 0 && grade.highlights === 0 && grade.mono === 0;
+}
+
+/** Cor pura (saturação e valor máximos) de um matiz em graus. */
+function hueRgb(hueDeg: number): [number, number, number] {
+  const h = (((hueDeg % 360) + 360) % 360) / 60;
+  const x = 1 - Math.abs((h % 2) - 1);
+  if (h < 1) return [1, x, 0];
+  if (h < 2) return [x, 1, 0];
+  if (h < 3) return [0, 1, x];
+  if (h < 4) return [0, x, 1];
+  if (h < 5) return [x, 0, 1];
+  return [1, 0, x];
 }
 
 /** Transformação comum do preview e do LUT gerado para a exportação. Canais em 0..1. */
@@ -124,6 +145,16 @@ export function applyColorGrade(rgb: readonly [number, number, number], grade: C
     r = nr;
     g = ng;
     b = nb;
+  }
+  if (grade.mono > 0) {
+    // duotone de edição: sombras pretas, meios-tons na cor escolhida, luzes estouram para o branco
+    const lum = Math.max(0, Math.min(1, 0.2126 * r + 0.7152 * g + 0.0722 * b));
+    const tone = hueRgb(grade.monoHue);
+    const duo = tone.map((c) => (lum < 0.5 ? c * 2 * lum : c + (1 - c) * (2 * lum - 1))) as [number, number, number];
+    const a = Math.min(1, grade.mono);
+    r = r * (1 - a) + duo[0] * a;
+    g = g * (1 - a) + duo[1] * a;
+    b = b * (1 - a) + duo[2] * a;
   }
   return [r, g, b].map((channel) => Math.max(0, Math.min(1, channel))) as [number, number, number];
 }
@@ -288,6 +319,8 @@ export const EFFECTS: EffectDef[] = [
       { key: 'midtones', label: 'Médios', min: -1, max: 1, step: 0.01, default: 0 },
       { key: 'highlights', label: 'Realces', min: -1, max: 1, step: 0.01, default: 0 },
       { key: 'vignette', label: 'Vinheta', min: 0, max: 1, step: 0.01, default: 0 },
+      { key: 'mono', label: 'Tinta de uma cor', min: 0, max: 1, step: 0.01, default: 0 },
+      { key: 'monoHue', label: 'Cor da tinta', min: 0, max: 360, step: 1, default: 0, unit: '°' },
     ],
   },
   {
@@ -303,6 +336,17 @@ export const EFFECTS: EffectDef[] = [
     group: 'Estilo',
     description: 'Escurece as bordas.',
     params: [{ key: 'strength', label: 'Força', min: 0, max: 1, step: 0.05, default: 0.5 }],
+  },
+  {
+    id: 'bloom',
+    label: 'Brilho (bloom)',
+    group: 'Estilo',
+    description: 'As partes claras da imagem ganham um halo de luz, como nas edições de anime.',
+    params: [
+      { key: 'strength', label: 'Força', min: 0, max: 1, step: 0.05, default: 0.4 },
+      { key: 'radius', label: 'Raio', min: 2, max: 40, step: 1, default: 14, unit: 'px' },
+      { key: 'threshold', label: 'A partir do claro', min: 0.3, max: 0.95, step: 0.05, default: 0.62 },
+    ],
   },
 ];
 
@@ -477,6 +521,12 @@ export interface ClipLook {
   highlights: number;
   rgbSplit: number;
   vignette: number;
+  /** Halo de luz nas partes claras (0 = sem brilho). */
+  bloom: number;
+  /** Raio do halo, em px do projeto. */
+  bloomRadius: number;
+  /** A partir de qual luminância (0..1) a imagem brilha. */
+  bloomThreshold: number;
 }
 
 /** Tremida: amplitude cai linearmente até zero no fim da duração. */
@@ -506,6 +556,7 @@ export function evalClipLook(clip: Pick<Clip, 'effects' | 'transitionIn' | 'tran
   const look: ClipLook = {
     zoom: 1, dx: 0, dy: 0, alpha: clip.transform.opacity, overlays: [], blur: 0, brightness: 0, contrast: 1, saturation: 1,
     exposure: 0, temperature: 0, tint: 0, hue: 0, shadows: 0, midtones: 0, highlights: 0, rgbSplit: 0, vignette: 0,
+    bloom: 0, bloomRadius: 14, bloomThreshold: 0.62,
   };
   for (const fx of clip.effects) {
     if (!fx.enabled) continue;
@@ -550,6 +601,13 @@ export function evalClipLook(clip: Pick<Clip, 'effects' | 'transitionIn' | 'tran
       }
       case 'vignette':
         look.vignette = Math.max(look.vignette, param(fx, 'strength'));
+        break;
+      case 'bloom':
+        if (param(fx, 'strength') > look.bloom) {
+          look.bloom = param(fx, 'strength');
+          look.bloomRadius = param(fx, 'radius');
+          look.bloomThreshold = param(fx, 'threshold');
+        }
         break;
     }
   }

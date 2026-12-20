@@ -50,7 +50,7 @@ describe('efeitos', () => {
   it('matching cromático local é limitado e LUT interpola a mesma transformação', () => {
     expect(matchSceneColor([0, 0, 0, 1, 1, 0, 0, 0, 1, 0, 0, 0], [1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1])).toEqual({ temperature: 8, tint: 0 });
     expect(matchSceneColor([], [])).toEqual({ temperature: 0, tint: 0 });
-    const grade = { brightness: 0.02, contrast: 1.08, saturation: 0.92, exposure: 0.25, temperature: 12, tint: -4, hue: 18, shadows: -0.1, midtones: 0.05, highlights: 0.08 };
+    const grade = { brightness: 0.02, contrast: 1.08, saturation: 0.92, exposure: 0.25, temperature: 12, tint: -4, hue: 18, shadows: -0.1, midtones: 0.05, highlights: 0.08, mono: 0, monoHue: 0 };
     const lut = createColorGradeLut(grade, 17);
     const direct = applyColorGrade([0.31, 0.53, 0.72], grade);
     const sampled = sampleColorGradeLut([0.31, 0.53, 0.72], lut);

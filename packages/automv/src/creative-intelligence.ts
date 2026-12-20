@@ -42,7 +42,7 @@ import {
   type ContinuityRelation,
 } from './continuity-engine.js';
 import type { EpisodeInput, GenerateOptions, MusicInput } from './generate.js';
-import { chooseMusicRange, suggestMusicRanges } from './music-selection.js';
+import { bestMusicWindows, chooseMusicRange } from './music-selection.js';
 import {
   evaluateGlobalAmvQuality,
   type GlobalQualityReport,
@@ -163,7 +163,8 @@ export function prepareCreativeDirectionSession(
           highI: Math.max(...intensities),
         }
       : null;
-    const best = suggestMusicRanges(m, input.options.durationS, fit, 1)[0];
+    // mesmo trecho que a geração escolhe (senão o plano criativo e a montagem usam partes diferentes)
+    const best = bestMusicWindows(m, input.options.durationS, { style: input.options.style, fit, lyrics: input.options.lyrics }, 1)[0];
     musicRange = best ? [best.startS, best.endS] : chooseMusicRange(m, input.options.durationS, null);
   }
 

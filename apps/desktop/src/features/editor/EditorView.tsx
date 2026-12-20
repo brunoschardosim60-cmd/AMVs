@@ -174,10 +174,13 @@ export function EditorView({ session }: { session: ProjectSession }) {
   const selection = useEditor((s) => s.selection);
   const select = useEditor((s) => s.select);
   const inspectorOpenSeq = useEditor((s) => s.inspectorOpenSeq);
-  // altura inicial: cabem todas as trilhas (sem esconder "Efeitos" atrás de rolagem), até ~56% da janela
+  // altura inicial: cabem todas as trilhas, até ~48% da janela — a prévia é onde o AMV gerado é
+  // conferido; com 56% ela ficava pequena demais em telas de notebook (1366×768/1440×900)
   const [timelineH, setTimelineH] = useState(() => {
     const need = project.tracks.reduce((a, t) => a + TRACK_H[t.kind], 0) + 76; // + barra de ferramentas e régua
-    return Math.round(Math.max(TIMELINE_MIN, Math.min(need, (window.innerHeight - 90) * 0.56)));
+    // em tela baixa (notebook 768–900 px) a prévia ainda precisa de altura para conferir o vídeo
+    const share = window.innerHeight < 900 ? 0.4 : 0.48;
+    return Math.round(Math.max(TIMELINE_MIN, Math.min(need, (window.innerHeight - 90) * share)));
   });
   const dragRef = useRef<{ y: number; h: number } | null>(null);
   const workspaceRef = useRef<HTMLDivElement>(null);

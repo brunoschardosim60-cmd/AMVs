@@ -164,3 +164,33 @@ describe('avaliador audiovisual', () => {
     expect(report.coverage.temporal.score!).toBeGreaterThanOrEqual(0);
   });
 });
+
+describe('repetição percebida', () => {
+  function withClips(clips: Array<[string, number, number, number]>, durationS = 90) {
+    let project: Project = createProject({ name: 'rep', settings: { width: 320, height: 180, fps: { num: 30, den: 1 } } });
+    const videoTrack = project.tracks.find((track) => track.kind === 'video' && track.name === 'V1')!;
+    project = applyCommand(project, { type: 'asset.add', asset: AssetSchema.parse({
+      id: 'episode', name: 'episode', path: 'episode.media', hash: 'episode', kind: 'video', status: 'ok', importedAt: '', tags: [], favorite: false, error: null,
+      probe: { container: 'test', durationUs: durationS * S, sizeBytes: 1, bitRate: null, video: { codec: 'h264', profile: null, width: 320, height: 180, pixFmt: 'yuv420p', bitDepth: 8, fps: { num: 30, den: 1 }, avgFps: null, vfr: false, frameCount: 600 }, audio: [], subtitles: [], tags: {} },
+    }) }).project;
+    project = applyCommand(project, { type: 'batch', commands: clips.map(([id, start, dur, src]) => ({
+      type: 'clip.add' as const,
+      clip: ClipSchema.parse({ id, trackId: videoTrack.id, assetId: 'episode', timelineStartUs: start * S, durationUs: dur * S, sourceInUs: src * S, sourceOutUs: (src + dur) * S, origin: 'user' }),
+    })) }).project;
+    const episode: EpisodeAnalysis = {
+      version: 'test', durationS,
+      shots: [{ startS: 0, endS: 9, motion: 0.5, loud: 0.5, intensity: 0.7, brightness: 0.6, tags: ['ação'], line: null, peakS: 1 }, { startS: 9, endS: durationS, motion: 0.5, loud: 0.5, intensity: 0.7, brightness: 0.6, tags: ['ação'], line: null, peakS: 10 }],
+      sequences: [], speech: [], subtitles: [], intensityCurve: [], curveStepS: 1,
+    };
+    return evaluateAudiovisualQuality({ project, episodes: new Map([['episode', episode]]) }).issues.filter((i) => i.dimension === 'repetition');
+  }
+
+  it('dois trechos diferentes de um plano longo, um logo depois do outro, não contam como repetição', () => {
+    expect(withClips([['a', 0, 1, 0.5], ['x', 1, 1, 20], ['b', 2, 1, 4]])).toHaveLength(0);
+  });
+
+  it('os mesmos quadros duas vezes, ou o mesmo plano voltando longe dali, contam', () => {
+    expect(withClips([['a', 0, 1, 0.5], ['b', 2, 1, 0.8]])).toHaveLength(1);
+    expect(withClips([['a', 0, 1, 0.5], ['b', 40, 1, 5]])).toHaveLength(1);
+  });
+});

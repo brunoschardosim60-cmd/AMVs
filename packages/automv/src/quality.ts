@@ -292,15 +292,30 @@ export function evaluateAudiovisualQuality(input: QualityInputs): QualityReport 
       }
     }
     const reportedRepeatIds = new Set<string>();
+    // Repetição que o público percebe: os mesmos quadros duas vezes, ou o mesmo plano/enquadramento
+    // voltando longe dali. Dois trechos diferentes de um plano longo usados em seguida (ou o
+    // campo/contracampo de um diálogo) são a mesma cena andando, não um "loop".
+    const perceivedRepeat = (occurrences: Clip[], farUs: number, checkOverlap: boolean) => {
+      const sorted = [...occurrences].sort((a, b) => a.timelineStartUs - b.timelineStartUs);
+      for (let i = 0; i < sorted.length; i++) {
+        for (let j = i + 1; j < sorted.length; j++) {
+          const a = sorted[i]!;
+          const b = sorted[j]!;
+          if (checkOverlap && a.sourceInUs < b.sourceOutUs - 100_000 && b.sourceInUs < a.sourceOutUs - 100_000) return true;
+          if (j === i + 1 && b.timelineStartUs - a.timelineStartUs > farUs) return true;
+        }
+      }
+      return false;
+    };
     for (const occurrences of sourceOccurrences.values()) {
-      if (occurrences.length < 2) continue;
+      if (occurrences.length < 2 || !perceivedRepeat(occurrences, 15_000_000, true)) continue;
       const first = occurrences[0]!;
       const repeated = occurrences.at(-1)!;
       occurrences.forEach((c) => reportedRepeatIds.add(c.id));
       issues.push(issue('repetition', first.timelineStartUs, clipEndUs(repeated), occurrences.length >= 3 ? 'medium' : 'low', 'mesma cena reutilizada', [`A mesma cena de origem aparece ${occurrences.length} vezes`, `Asset ${first.assetId}, origem ${((first.sourceInUs) / 1e6).toFixed(2)} s`], 'Os clipes mapeiam para o mesmo plano detectado na análise do episódio.', 'Considere substituir uma ocorrência por outro plano ou mantenha-a se a repetição for um recurso rítmico deliberado.', occurrences.map((clip) => clip.id)));
     }
     for (const [fp, occurrences] of fingerprintOccurrences) {
-      if (occurrences.length < 2) continue;
+      if (occurrences.length < 2 || !perceivedRepeat(occurrences, 30_000_000, false)) continue;
       if (occurrences.every((c) => reportedRepeatIds.has(c.id))) continue;
       const first = occurrences[0]!;
       const repeated = occurrences.at(-1)!;
@@ -493,7 +508,7 @@ export function evaluateAudiovisualQuality(input: QualityInputs): QualityReport 
     const linearGain = active.reduce((sum, clip) => sum + Math.pow(10, (clip.audio.gainDb + (audioTrackById.get(clip.trackId)?.gainDb ?? 0)) / 20), 0);
     const db = 20 * Math.log10(Math.max(linearGain, 1e-6));
     if (db > 6) {
-      issues.push(issue('audio', start, end, 'medium', 'muitas fontes de áudio sobrepostas', [`${active.length} clipes ativos; ganho nominal acumulado ${db.toFixed(1)} dB`, 'A exportação limita o pico do mix, o que pode comprimir transientes'], 'Há várias fontes simultâneas com ganho nominal alto; o limitador evita ultrapassar o teto, mas não garante clareza da mixagem.', 'Ouça o trecho e reduza ganhos/duplique menos fontes se houver mascaramento.', active.map((clip) => clip.id)));
+      issues.push(issue('audio', start, end, 'low', 'muitas fontes de áudio sobrepostas', [`${active.length} clipes ativos; ganho nominal acumulado ${db.toFixed(1)} dB`, 'A exportação limita o pico do mix, o que pode comprimir transientes'], 'Há várias fontes simultâneas com ganho nominal alto; o limitador evita ultrapassar o teto, mas não garante clareza da mixagem.', 'Ouça o trecho e reduza ganhos/duplique menos fontes se houver mascaramento.', active.map((clip) => clip.id)));
     }
   }
 

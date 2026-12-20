@@ -1,5 +1,6 @@
 import { inspectFile, joinPath } from '@amv/media';
 import { ALPHA_CUTOUT_TAG, clipEndUs, ClipSchema, isInternalCutoutAsset, newId, sourceTimeAt, type Asset, type Clip, type Command, type Project } from '@amv/project';
+import { COLOR_POP_REASON, TITLE_BEHIND_REASON } from '@amv/automv';
 import type { Platform } from '../platform/types';
 import type { ProjectSession } from './session';
 
@@ -28,15 +29,17 @@ export function stripProvisionalV2Cutouts(project: Project, commands: Command[])
     kept.push(cmd);
   }
   if (!removedRanges.length) return kept;
-  return kept.map((cmd) => {
-    if (cmd.type !== 'clip.add' || !cmd.clip.text?.behindCutout) return cmd;
+  return kept.flatMap((cmd): Command[] => {
+    if (cmd.type !== 'clip.add' || !cmd.clip.text?.behindCutout) return [cmd];
     const cStart = cmd.clip.timelineStartUs;
     const cEnd = clipEndUs(cmd.clip);
-    if (!removedRanges.some(([a, b]) => cStart < b && cEnd > a)) return cmd;
-    return {
+    if (!removedRanges.some(([a, b]) => cStart < b && cEnd > a)) return [cmd];
+    // título gigante só faz sentido atrás do personagem: sem recorte, sai (não cobre o rosto)
+    if ((cmd.clip.reason ?? '').startsWith(TITLE_BEHIND_REASON)) return [];
+    return [{
       type: 'clip.add',
       clip: { ...cmd.clip, text: { ...cmd.clip.text, behindCutout: false } },
-    };
+    }];
   });
 }
 
@@ -225,9 +228,11 @@ export async function upgradeGeneratedV2Cutouts(
       const srcFps = asset.probe?.video?.fps
         ? asset.probe.video.fps.num / Math.max(1, asset.probe.video.fps.den)
         : project.settings.fps.num / Math.max(1, project.settings.fps.den);
+      const colorPop = (clip.reason ?? '').startsWith(COLOR_POP_REASON);
       const { mediaPath, engine } = await generateCutoutClipForRange(platform, asset, srcStartS, srcSpanS, {
         fps: Math.min(30, Math.max(15, srcFps)),
-        strokePx: 0,
+        // no color pop um filete branco fino separa o personagem colorido do fundo cinza
+        strokePx: colorPop ? 3 : 0,
         focus: focusByClipId?.get(clip.id),
       });
       const inspected = await inspectFile(env, mediaPath);
@@ -248,9 +253,34 @@ export async function upgradeGeneratedV2Cutouts(
           sourceInUs: 0,
           sourceOutUs: cutSpanUs,
           mask: 'none',
-          reason: `Personagem recortado por IA (${engine}) em movimento 1:1 com letra atrás`,
+          reason: colorPop
+            ? `${clip.reason} · recorte por IA (${engine}) em movimento 1:1`
+            : `Personagem recortado por IA (${engine}) em movimento 1:1 com letra atrás`,
         },
       };
+      if (colorPop) {
+        // fundo (V1 embaixo) em preto e branco só enquanto o recorte está na tela
+        const v1Index = nextCommands.findIndex((other) =>
+          other?.type === 'clip.add'
+          && other.clip.trackId !== v2Track.id
+          && project.tracks.find((track) => track.id === other.clip.trackId)?.kind === 'video'
+          && other.clip.assetId === clip.assetId
+          && Math.abs(other.clip.timelineStartUs - clip.timelineStartUs) < 2_000);
+        const under = v1Index >= 0 ? nextCommands[v1Index] : null;
+        if (under && under.type === 'clip.add') {
+          nextCommands[v1Index] = {
+            type: 'clip.add',
+            clip: {
+              ...under.clip,
+              effects: [
+                ...under.clip.effects,
+                { id: `look-colorpop-${newId('fx')}`, effect: 'color', enabled: true, params: { brightness: -0.02, contrast: 1.12, saturation: 0.08, exposure: -0.12 } },
+                { id: `look-colorpop-${newId('fx')}`, effect: 'vignette', enabled: true, params: { strength: 0.3 } },
+              ],
+            },
+          };
+        }
+      }
       upgraded++;
       lastEngine = engine;
     } catch {
@@ -267,7 +297,9 @@ export async function upgradeGeneratedV2Cutouts(
       const cStart = cmd.clip.timelineStartUs;
       const cEnd = clipEndUs(cmd.clip);
       const overlapsFailed = failedRangesUs.some(([a, b]) => cStart < b && cEnd > a);
-      if (overlapsFailed) {
+      if (overlapsFailed && (cmd.clip.reason ?? '').startsWith(TITLE_BEHIND_REASON)) {
+        nextCommands[i] = null;
+      } else if (overlapsFailed) {
         nextCommands[i] = {
           type: 'clip.add',
           clip: { ...cmd.clip, text: { ...cmd.clip.text, behindCutout: false } },
