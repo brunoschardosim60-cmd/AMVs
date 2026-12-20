@@ -303,8 +303,9 @@ describe('referências de edição: tinta de uma cor e clarão no compasso', () 
     for (const c of mono) expect(c.timelineStartUs / S).toBeGreaterThan(40 + 2.4);
     expect(r.finalReview?.checks.find((c) => c.id === 'color')?.detail).toMatch(/tinta de uma cor/);
     const flashes = v1.filter((c) => c.effects.some((e) => e.effect === 'flash')).map((c) => c.timelineStartUs / S);
-    expect(flashes.length).toBeGreaterThanOrEqual(2);
-    for (let i = 1; i < flashes.length; i++) expect(flashes[i]! - flashes[i - 1]!).toBeGreaterThan(3.5);
+    // luta: clarão a cada compasso forte e no golpe na batida, mas nunca pisca-pisca (≥ 0,7 s)
+    expect(flashes.length).toBeGreaterThanOrEqual(3);
+    for (let i = 1; i < flashes.length; i++) expect(flashes[i]! - flashes[i - 1]!).toBeGreaterThan(0.69);
     // nada disso no verso calmo
     expect(flashes.every((t) => t >= 39.5)).toBe(true);
   });

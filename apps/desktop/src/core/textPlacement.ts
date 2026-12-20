@@ -85,14 +85,19 @@ export async function placeTextAwayFromFaces(
   const texts = adds.map((cmd) => cmd.clip).filter((clip) => clip.trackId === textId && clip.text && PLACED_TEXT.test(clip.reason ?? ''));
   if (!texts.length || !v1.length) return { commands, moved: 0, checked: 0 };
 
-  const under = (t: number) => v1.find((clip) => t >= clip.timelineStartUs && t < clip.timelineStartUs + clip.durationUs);
+  // Um texto pode atravessar mais de um plano (o verso começa num close e termina num plano
+  // aberto): todo plano em que ele aparece de verdade conta, não só o do meio do texto.
   const byShot = new Map<string, { shot: Clip; texts: Clip[] }>();
   for (const text of texts) {
-    const shot = under(text.timelineStartUs + text.durationUs / 2);
-    if (!shot) continue;
-    const entry = byShot.get(shot.id) ?? { shot, texts: [] };
-    entry.texts.push(text);
-    byShot.set(shot.id, entry);
+    const t0 = text.timelineStartUs;
+    const t1 = text.timelineStartUs + text.durationUs;
+    for (const shot of v1) {
+      const overlap = Math.min(t1, shot.timelineStartUs + shot.durationUs) - Math.max(t0, shot.timelineStartUs);
+      if (overlap < Math.min(120_000, text.durationUs * 0.4)) continue;
+      const entry = byShot.get(shot.id) ?? { shot, texts: [] };
+      entry.texts.push(text);
+      byShot.set(shot.id, entry);
+    }
   }
   const maxShots = options.maxShots ?? 36;
   // primeiro os textos no centro da tela (os que mais cobrem rosto)
@@ -100,14 +105,19 @@ export async function placeTextAwayFromFaces(
     .sort((a, b) => Math.min(...a.texts.map((t) => Math.abs(t.transform.y))) - Math.min(...b.texts.map((t) => Math.abs(t.transform.y))))
     .slice(0, maxShots);
 
-  const newY = new Map<string, number>();
+  const headsByText = new Map<string, { top: number; bottom: number }>();
   let checked = 0;
   let failures = 0;
   for (const { shot, texts: shotTexts } of queue) {
     if (options.signal?.aborted) break;
     const asset = project.assets.find((item) => item.id === shot.assetId);
     if (!asset) continue;
-    const mid = Math.min(...shotTexts.map((t) => t.timelineStartUs)) / 2 + Math.max(...shotTexts.map((t) => t.timelineStartUs + t.durationUs)) / 2;
+    // quadro do meio do trecho em que o texto está SOBRE este plano (antes podia cair fora do plano
+    // e ler o personagem de outra cena)
+    const shotEnd = shot.timelineStartUs + shot.durationUs;
+    const a = Math.max(shot.timelineStartUs, Math.min(...shotTexts.map((t) => t.timelineStartUs)));
+    const b = Math.min(shotEnd, Math.max(...shotTexts.map((t) => t.timelineStartUs + t.durationUs)));
+    const mid = Math.max(shot.timelineStartUs, Math.min(shotEnd - 1, (a + b) / 2));
     const srcS = (shot.sourceInUs + Math.max(0, mid - shot.timelineStartUs) * (shot.speed || 1)) / S;
     let head: HeadBand | null = null;
     try {
@@ -136,9 +146,18 @@ export async function placeTextAwayFromFaces(
     const toScreen = (n: number) => H / 2 + shot.transform.y + (n - 0.5) * H * scale;
     const screenHead = { top: toScreen(head.top), bottom: toScreen(head.bottom) };
     for (const text of shotTexts) {
-      const y = textYAvoidingHead(text.transform.y, textHalfHeight(text), screenHead, H);
-      if (y !== null) newY.set(text.id, y);
+      const prev = headsByText.get(text.id);
+      headsByText.set(text.id, prev
+        ? { top: Math.min(prev.top, screenHead.top), bottom: Math.max(prev.bottom, screenHead.bottom) }
+        : screenHead);
     }
+  }
+  const newY = new Map<string, number>();
+  for (const text of texts) {
+    const head = headsByText.get(text.id);
+    if (!head) continue;
+    const y = textYAvoidingHead(text.transform.y, textHalfHeight(text), head, H);
+    if (y !== null) newY.set(text.id, y);
   }
   if (!newY.size) return { commands, moved: 0, checked };
   const out = commands.map((cmd) => {

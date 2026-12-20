@@ -1080,6 +1080,18 @@ export class Player {
     } else {
       ctx.drawImage(drawable, sx, sy, cw, ch, (-w / 2) * k, (-h / 2) * k, w * k, h * k);
     }
+    if (look.bloom > 0) {
+      // Brilho (bloom): mesmo limiar/raio/força da exportação. Limiar por brilho+contraste:
+      // v → clip((v − t)/(1 − t)), depois desfoque e soma por "tela".
+      const t = Math.max(0.3, Math.min(0.95, look.bloomThreshold));
+      const slope = 1 / (1 - t);
+      const contrastK = 1 + 2 * t * slope;
+      const brightnessK = slope / contrastK;
+      ctx.globalCompositeOperation = 'screen';
+      ctx.globalAlpha = look.alpha * Math.max(0, Math.min(1, opacity)) * Math.min(1, look.bloom);
+      ctx.filter = [...filters, `brightness(${brightnessK.toFixed(4)})`, `contrast(${contrastK.toFixed(4)})`, `blur(${Math.max(0.5, look.bloomRadius * k).toFixed(2)}px)`].join(' ');
+      ctx.drawImage(drawable, sx, sy, cw, ch, (-w / 2) * k, (-h / 2) * k, w * k, h * k);
+    }
     ctx.restore();
     if (look.vignette > 0) {
       const W = ctx.canvas.width;

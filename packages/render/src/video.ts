@@ -443,8 +443,15 @@ export function windowArgs(o: WindowInput): WindowJob {
         );
         chain.push(`[${inputIdx}:v:0]setpts=(PTS-STARTPTS)/${n(c.speed)}`);
       }
-      const useSmoothBlend = src.kind === 'video' && (c.speed <= 0.82 || hasSpeedCurve(c)) && o.enc.quality >= 1 && chainLen <= 3.5;
-      chain.push(useSmoothBlend ? `minterpolate=fps=${FPS}:mi_mode=blend` : `fps=${FPS}:round=near`);
+      // Câmera lenta: interpolação por movimento (mci) em vez de mistura de quadros. A mistura
+      // deixava o golpe com "imagem dupla"; a interpolação mantém o traço do anime inteiro e a
+      // detecção de troca de cena (scd) impede que dois planos diferentes sejam fundidos.
+      const useSmoothBlend = src.kind === 'video' && (c.speed <= 0.82 || hasSpeedCurve(c)) && chainLen <= 3.5;
+      chain.push(useSmoothBlend
+        ? (o.enc.quality >= 1
+          ? `minterpolate=fps=${FPS}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1:scd=fdiff`
+          : `minterpolate=fps=${FPS}:mi_mode=blend`)
+        : `fps=${FPS}:round=near`);
       // recorte
       const cr = tr.crop;
       const cw = srcW * (1 - cr.left - cr.right);
@@ -499,6 +506,24 @@ export function windowArgs(o: WindowInput): WindowJob {
       if (blur > 0) chain.push(`gblur=sigma=${n(blur * kx, 3)}`);
       const rgb = Math.round(sum(c, 'rgb_split', 'amount') * kx);
       if (rgb > 0) chain.push('format=gbrap', `rgbashift=rh=${-rgb}:bh=${rgb}`);
+      // Brilho (bloom): as partes claras ganham halo de luz. O halo é feito em 1/4 da resolução
+      // (desfoque largo custa caro em 1080p) e somado por "tela" na imagem — no preview, o mesmo
+      // limiar/raio/força (player.ts). A camada do halo não tem alfa: o recorte em V2 continua recortado.
+      const bloomFx = c.effects.filter((f) => f.enabled && f.effect === 'bloom' && param(f, 'strength') > 0);
+      if (bloomFx.length) {
+        const top = bloomFx.reduce((a, b) => (param(b, 'strength') > param(a, 'strength') ? b : a));
+        const strength = Math.min(1, param(top, 'strength'));
+        const thr = Math.round(Math.max(0.3, Math.min(0.95, param(top, 'threshold'))) * 255);
+        const sigma = Math.max(0.5, (param(top, 'radius') * kx) / 4);
+        const qw = Math.max(2, even(LW / 4));
+        const qh = Math.max(2, even(LH / 4));
+        const curve = `clip((val-${thr})*255/${255 - thr},0,255)`;
+        chain.push(
+          `format=gbrap,split[${lbl}ba][${lbl}bb];`
+          + `[${lbl}bb]scale=${qw}:${qh}:flags=bilinear,lutrgb=r='${curve}':g='${curve}':b='${curve}':a=0,gblur=sigma=${n(sigma, 3)},scale=${LW}:${LH}:flags=bilinear[${lbl}bc];`
+          + `[${lbl}ba][${lbl}bc]blend=all_mode=screen:all_opacity=${n(strength, 3)}`,
+        );
+      }
       const vig = Math.max(
         0,
         ...c.effects.filter((f) => f.enabled && f.effect === 'color').map((f) => param(f, 'vignette')),

@@ -94,6 +94,8 @@ export function GenerateDialog({
   const [autonomousSpeech, setAutonomousSpeech] = useState(true);
   const [style, setStyle] = useState<StyleId>('hype');
   const [styleMode, setStyleMode] = useState<'auto' | 'manual'>('auto');
+  // palavra gigante atrás do personagem no drop (ex.: nome do personagem)
+  const [titleText, setTitleText] = useState('');
   const [musicDriveMode, setMusicDriveMode] = useState<'lyric-kinetic' | 'pure-rhythm' | 'lyric-verse' | 'narrative-climax'>('lyric-kinetic');
   // letra da música na tela por padrão: extrai do áudio (Whisper) quando não há .LRC/.SRT
   const [autoExtractMusicLyrics, setAutoExtractMusicLyrics] = useState(true);
@@ -1378,6 +1380,9 @@ export function GenerateDialog({
       }
       const opts: GenerateOptions = {
         autonomous: isAutonomous,
+        // clima escolhido no automático: o diretor decide o resto, mas não troca a intenção
+        ...(isAutonomous && styleMode === 'manual' ? { lockedStyle: style } : {}),
+        ...(titleText.trim() ? { titleText: titleText.trim() } : {}),
         useSfx: effectiveUseSfx,
         sfxMode,
         animeHitAudio: isAutonomous,
@@ -1570,7 +1575,7 @@ export function GenerateDialog({
         try {
           const up = await upgradeGeneratedV2Cutouts(platform, session, session.project, r.commands);
           finalCommands = up.commands;
-          if (up.upgraded > 0) r.warnings.push('Recortes reais gerados: ' + up.upgraded + (up.engine ? ' (' + up.engine + ')' : '') + '.');
+          if (up.upgraded > 0) r.warnings.push(`Personagem recortado por IA em ${up.upgraded} momento(s) (destaque no drop e nos picos).`);
         } catch {
           finalCommands = stripProvisionalV2Cutouts(session.project, r.commands);
         }
@@ -1891,18 +1896,40 @@ export function GenerateDialog({
               </ul>
             </div>
           )}
-          {result.review.issues.length > 0 && (
+          {result.review.issues.some((issue) => issue.severity !== 'low') && (
+            <div className="rounded-md border border-line-soft p-3 text-xs text-ink-soft">
+              <p className="mb-1.5 font-medium text-ink">Vale conferir (clique para ir ao trecho)</p>
+              <ul className="space-y-1">
+                {result.review.issues.filter((issue) => issue.severity !== 'low').map((issue, index) => (
+                  <li key={issue.startUs + ':' + issue.type + ':' + index}>
+                    <button
+                      type="button"
+                      className="text-left hover:text-ink"
+                      onClick={() => {
+                        useEditor.getState().setPlayhead(issue.startUs);
+                        try {
+                          getPlayer(session).seek(issue.startUs);
+                        } catch {}
+                        onClose();
+                      }}
+                    >
+                      <span className="tnum text-violet-strong underline-offset-2 hover:underline">{mmss(issue.startUs / S)}</span> · {issue.suggestion}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {result.warnings.some(isInfoNote) && (
             <ul className="space-y-1 rounded-md border border-line-soft p-3 text-xs text-ink-soft">
-              {result.review.issues.map((issue, index) => (
-                <li key={issue.startUs + ':' + issue.type + ':' + index}>
-                  <span className="tnum text-muted">{mmss(issue.startUs / S)}</span> · {issue.suggestion}
-                </li>
+              {result.warnings.filter(isInfoNote).map((w) => (
+                <li key={w} className="flex items-start gap-2"><CheckCircle2 size={13} className="mt-px shrink-0 text-ok" />{w}</li>
               ))}
             </ul>
           )}
-          {result.warnings.length > 0 && (
+          {result.warnings.some((w) => !isInfoNote(w)) && (
             <ul className="space-y-1 rounded-md border border-warn/30 bg-warn/10 p-3 text-xs text-ink-soft">
-              {result.warnings.map((w) => (
+              {result.warnings.filter((w) => !isInfoNote(w)).map((w) => (
                 <li key={w}>{w}</li>
               ))}
             </ul>
@@ -2203,6 +2230,35 @@ export function GenerateDialog({
               )}
             </div>
 
+            <div>
+              <p className="mb-1.5 text-xs font-medium text-ink-soft">Clima do AMV</p>
+              <div className="flex flex-wrap gap-1" role="radiogroup" aria-label="Clima do AMV">
+                {AUTO_MOODS.map((mood) => {
+                  const active = mood.style === null ? styleMode === 'auto' : styleMode === 'manual' && style === mood.style;
+                  return (
+                    <button
+                      key={mood.label}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      title={mood.hint}
+                      onClick={() => {
+                        if (mood.style === null) setStyleMode('auto');
+                        else { setStyle(mood.style); setStyleMode('manual'); }
+                      }}
+                      className={`rounded-control border px-2.5 py-1 text-xs ${active ? 'border-violet bg-violet/15 font-semibold text-ink' : 'border-line text-muted hover:text-ink'}`}
+                    >
+                      {mood.label}
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="mt-1 text-2xs leading-snug text-muted">
+                {AUTO_MOODS.find((mood) => (mood.style === null ? styleMode === 'auto' : styleMode === 'manual' && style === mood.style))?.hint
+                  ?? 'O diretor escolhe pelo episódio e pela música.'}
+              </p>
+            </div>
+
             <div className="space-y-2 rounded-control border border-line-soft p-3">
               <div className="flex items-center justify-between gap-2">
                 <p className="text-xs font-medium text-ink-soft">Letra da música (opcional)</p>
@@ -2307,6 +2363,7 @@ export function GenerateDialog({
                   </label>
                 )}
               </div>
+              <TitleWordField value={titleText} onChange={setTitleText} disabled={!showText} />
             </div>
 
             {music && inputs.length > 0 && (
@@ -2932,6 +2989,9 @@ export function GenerateDialog({
                   Destacar personagem no drop (letra atrás)
                 </label>
               )}
+              {showText && useEffects && depthCutoutOnDrop && (
+                <div className="ml-5"><TitleWordField value={titleText} onChange={setTitleText} /></div>
+              )}
             </div>
 
             <div>
@@ -3037,4 +3097,34 @@ function DirectorPlanCard({ music, range, fullSong, episodes, showText, speech, 
       </ul>
     </div>
   );
+}
+
+/** Climas do modo automático: o usuário diz a intenção, o diretor faz o resto. */
+const AUTO_MOODS: { label: string; style: StyleId | null; hint: string }[] = [
+  { label: 'Automático', style: null, hint: 'O diretor escolhe pelo episódio e pela música.' },
+  { label: 'Luta', style: 'hype', hint: 'Explode cedo: rajadas de cortes na batida, clarões e câmera lenta no golpe.' },
+  { label: 'Superação', style: 'superacao', hint: 'Começa pesado, o fundo do poço antes da virada e a explosão depois da metade.' },
+  { label: 'Rápido', style: 'rapido', hint: 'Cortes de meia batida nos golpes; segura só nos trechos calmos.' },
+  { label: 'Emocional', style: 'emocional', hint: 'Poucos cortes, cenas longas e transições suaves.' },
+];
+
+function TitleWordField({ value, onChange, disabled }: { value: string; onChange: (value: string) => void; disabled?: boolean }) {
+  return (
+    <label className={`mt-1 block border-t border-line-soft pt-2 text-xs ${disabled ? 'opacity-50' : ''}`}>
+      <span className="text-ink-soft">Palavra gigante atrás do personagem (opcional)</span>
+      <input
+        className="mt-1 h-8 w-full rounded-control border border-line bg-base px-2 text-xs uppercase tracking-wide text-ink placeholder:normal-case placeholder:tracking-normal placeholder:text-faint"
+        value={value}
+        disabled={disabled}
+        maxLength={24}
+        onChange={(event) => onChange(event.target.value)}
+        placeholder="Ex.: ASTA — vazio usa a palavra forte da fala de impacto"
+      />
+    </label>
+  );
+}
+
+/** Mensagens do resultado que são informação (o que foi feito), não alerta. */
+function isInfoNote(message: string): boolean {
+  return /^(Personagem recortado por IA|Letra\/fala afastada do rosto)/.test(message);
 }

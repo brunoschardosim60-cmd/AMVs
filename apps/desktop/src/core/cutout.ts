@@ -1,6 +1,6 @@
 import { inspectFile, joinPath } from '@amv/media';
 import { ALPHA_CUTOUT_TAG, clipEndUs, ClipSchema, isInternalCutoutAsset, newId, sourceTimeAt, type Asset, type Clip, type Command, type Project } from '@amv/project';
-import { COLOR_POP_REASON } from '@amv/automv';
+import { COLOR_POP_REASON, TITLE_BEHIND_REASON } from '@amv/automv';
 import type { Platform } from '../platform/types';
 import type { ProjectSession } from './session';
 
@@ -29,15 +29,17 @@ export function stripProvisionalV2Cutouts(project: Project, commands: Command[])
     kept.push(cmd);
   }
   if (!removedRanges.length) return kept;
-  return kept.map((cmd) => {
-    if (cmd.type !== 'clip.add' || !cmd.clip.text?.behindCutout) return cmd;
+  return kept.flatMap((cmd): Command[] => {
+    if (cmd.type !== 'clip.add' || !cmd.clip.text?.behindCutout) return [cmd];
     const cStart = cmd.clip.timelineStartUs;
     const cEnd = clipEndUs(cmd.clip);
-    if (!removedRanges.some(([a, b]) => cStart < b && cEnd > a)) return cmd;
-    return {
+    if (!removedRanges.some(([a, b]) => cStart < b && cEnd > a)) return [cmd];
+    // título gigante só faz sentido atrás do personagem: sem recorte, sai (não cobre o rosto)
+    if ((cmd.clip.reason ?? '').startsWith(TITLE_BEHIND_REASON)) return [];
+    return [{
       type: 'clip.add',
       clip: { ...cmd.clip, text: { ...cmd.clip.text, behindCutout: false } },
-    };
+    }];
   });
 }
 
@@ -295,7 +297,9 @@ export async function upgradeGeneratedV2Cutouts(
       const cStart = cmd.clip.timelineStartUs;
       const cEnd = clipEndUs(cmd.clip);
       const overlapsFailed = failedRangesUs.some(([a, b]) => cStart < b && cEnd > a);
-      if (overlapsFailed) {
+      if (overlapsFailed && (cmd.clip.reason ?? '').startsWith(TITLE_BEHIND_REASON)) {
+        nextCommands[i] = null;
+      } else if (overlapsFailed) {
         nextCommands[i] = {
           type: 'clip.add',
           clip: { ...cmd.clip, text: { ...cmd.clip.text, behindCutout: false } },

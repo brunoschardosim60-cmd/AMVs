@@ -508,7 +508,7 @@ export function evaluateAudiovisualQuality(input: QualityInputs): QualityReport 
     const linearGain = active.reduce((sum, clip) => sum + Math.pow(10, (clip.audio.gainDb + (audioTrackById.get(clip.trackId)?.gainDb ?? 0)) / 20), 0);
     const db = 20 * Math.log10(Math.max(linearGain, 1e-6));
     if (db > 6) {
-      issues.push(issue('audio', start, end, 'medium', 'muitas fontes de áudio sobrepostas', [`${active.length} clipes ativos; ganho nominal acumulado ${db.toFixed(1)} dB`, 'A exportação limita o pico do mix, o que pode comprimir transientes'], 'Há várias fontes simultâneas com ganho nominal alto; o limitador evita ultrapassar o teto, mas não garante clareza da mixagem.', 'Ouça o trecho e reduza ganhos/duplique menos fontes se houver mascaramento.', active.map((clip) => clip.id)));
+      issues.push(issue('audio', start, end, 'low', 'muitas fontes de áudio sobrepostas', [`${active.length} clipes ativos; ganho nominal acumulado ${db.toFixed(1)} dB`, 'A exportação limita o pico do mix, o que pode comprimir transientes'], 'Há várias fontes simultâneas com ganho nominal alto; o limitador evita ultrapassar o teto, mas não garante clareza da mixagem.', 'Ouça o trecho e reduza ganhos/duplique menos fontes se houver mascaramento.', active.map((clip) => clip.id)));
     }
   }
 

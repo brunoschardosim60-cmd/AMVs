@@ -438,6 +438,28 @@ describe('exportação', () => {
     expect(near(await pixel(out, 1.0), RED, 60)).toBe(true);
   });
 
+  it('brilho (bloom) e rampa de velocidade interpolada renderizam com a duração certa', async () => {
+    const p = await project((p) => [
+      clip(track(p, 'V1'), 'rg', 0, 2 * S, 0, {
+        sourceOutUs: 2_400_000,
+        effects: [{ id: 'bl', effect: 'bloom', enabled: true, params: { strength: 0.5, radius: 12, threshold: 0.6 } }],
+        keyframes: {
+          speed: [
+            { atUs: 0, value: 1.9, easing: 'linear' },
+            { atUs: 700_000, value: 1.9, easing: 'linear' },
+            { atUs: 820_000, value: 0.4, easing: 'ease-in-out' },
+            { atUs: 2 * S, value: 0.45, easing: 'linear' },
+          ],
+        },
+      }),
+    ]);
+    const out = join(dir, 'bloom-ramp.mp4');
+    const r = await renderProject(p, out, { width: 320, height: 180, enc: { codec: 'h264', quality: 1 }, audioBitrateK: 128 }, env(p, 'bloom-ramp'), () => undefined);
+    expect(r.frames).toBe(60);
+    // o halo soma luz (tela): a cor de base continua reconhecível
+    expect(near(await pixel(out, 0.2), RED, 90)).toBe(true);
+  });
+
   it('áudio: posição, ganho, fade e ducking por keyframes', async () => {
     const p = await project((p) => [
       clip(track(p, 'V1'), 'rg', 0, 4 * S, 0, { sourceOutUs: 4 * S }),

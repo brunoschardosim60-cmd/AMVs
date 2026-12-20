@@ -8,7 +8,7 @@
  */
 import type { Clip } from './schema.js';
 
-export type EffectId = 'zoom' | 'shake' | 'flash' | 'fade_in' | 'fade_out' | 'blur' | 'color' | 'rgb_split' | 'vignette';
+export type EffectId = 'zoom' | 'shake' | 'flash' | 'fade_in' | 'fade_out' | 'blur' | 'color' | 'rgb_split' | 'vignette' | 'bloom';
 export type TransitionId = 'dissolve' | 'dip_black' | 'dip_white' | 'flash' | 'whip_pan' | 'zoom_through' | 'match_cut' | 'cut_on_action';
 export type TransitionCurve = 'linear' | 'ease-in' | 'ease-out' | 'ease-in-out';
 
@@ -337,6 +337,17 @@ export const EFFECTS: EffectDef[] = [
     description: 'Escurece as bordas.',
     params: [{ key: 'strength', label: 'Força', min: 0, max: 1, step: 0.05, default: 0.5 }],
   },
+  {
+    id: 'bloom',
+    label: 'Brilho (bloom)',
+    group: 'Estilo',
+    description: 'As partes claras da imagem ganham um halo de luz, como nas edições de anime.',
+    params: [
+      { key: 'strength', label: 'Força', min: 0, max: 1, step: 0.05, default: 0.4 },
+      { key: 'radius', label: 'Raio', min: 2, max: 40, step: 1, default: 14, unit: 'px' },
+      { key: 'threshold', label: 'A partir do claro', min: 0.3, max: 0.95, step: 0.05, default: 0.62 },
+    ],
+  },
 ];
 
 export const TRANSITIONS: { id: TransitionId; label: string; description: string }[] = [
@@ -510,6 +521,12 @@ export interface ClipLook {
   highlights: number;
   rgbSplit: number;
   vignette: number;
+  /** Halo de luz nas partes claras (0 = sem brilho). */
+  bloom: number;
+  /** Raio do halo, em px do projeto. */
+  bloomRadius: number;
+  /** A partir de qual luminância (0..1) a imagem brilha. */
+  bloomThreshold: number;
 }
 
 /** Tremida: amplitude cai linearmente até zero no fim da duração. */
@@ -539,6 +556,7 @@ export function evalClipLook(clip: Pick<Clip, 'effects' | 'transitionIn' | 'tran
   const look: ClipLook = {
     zoom: 1, dx: 0, dy: 0, alpha: clip.transform.opacity, overlays: [], blur: 0, brightness: 0, contrast: 1, saturation: 1,
     exposure: 0, temperature: 0, tint: 0, hue: 0, shadows: 0, midtones: 0, highlights: 0, rgbSplit: 0, vignette: 0,
+    bloom: 0, bloomRadius: 14, bloomThreshold: 0.62,
   };
   for (const fx of clip.effects) {
     if (!fx.enabled) continue;
@@ -583,6 +601,13 @@ export function evalClipLook(clip: Pick<Clip, 'effects' | 'transitionIn' | 'tran
       }
       case 'vignette':
         look.vignette = Math.max(look.vignette, param(fx, 'strength'));
+        break;
+      case 'bloom':
+        if (param(fx, 'strength') > look.bloom) {
+          look.bloom = param(fx, 'strength');
+          look.bloomRadius = param(fx, 'radius');
+          look.bloomThreshold = param(fx, 'threshold');
+        }
         break;
     }
   }

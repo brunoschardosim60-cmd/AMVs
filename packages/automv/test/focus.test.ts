@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { buildSequences, shotKey, type EpisodeAnalysis, type LocalVisualFeatures, type MusicAnalysis, type Shot, type SpeechSegment } from '@amv/analysis';
-import { applyCommand, clipEndUs, createProject, findOverlaps, timelineLocalAtSource, type Asset, type Clip, type Project } from '@amv/project';
+import { applyCommand, clipEndUs, createProject, findOverlaps, speedCurveTotal, timelineLocalAtSource, type Asset, type Clip, type Project } from '@amv/project';
 import { chooseSequences, generateAmv, pickAudioStream, planFootage, suggestMusicRanges, type EpisodeInput, type GenerateOptions, type MusicInput } from '../src/index.js';
 
 const S = 1_000_000;
@@ -275,7 +275,7 @@ describe('golpe na batida', () => {
     expect(clips.filter((clip) => clip.effects.some((effect) => effect.effect === 'zoom')).length).toBe(0);
   });
 
-  it('não inventa slow motion sem FPS suficiente, em VFR ou quando desativado', () => {
+  it('não inventa slow motion em VFR ou quando desativado; com FPS igual, só a rampa de velocidade interpolada', () => {
     const makeEpisode = (fps: number, variableFrameRate = false) => {
       const ep = twoFights('ep1', 0.7, 0.7);
       ep.sourceFps = { num: fps, den: 1 };
@@ -291,7 +291,7 @@ describe('golpe na batida', () => {
       return ep;
     };
 
-    for (const ep of [makeEpisode(30), makeEpisode(120, true), makeEpisode(120)]) {
+    for (const ep of [makeEpisode(120, true), makeEpisode(120)]) {
       const disabled = ep.sourceFps?.num === 120 && !ep.variableFrameRate;
       const clips = run([ep], {
         focus: 'fight',
@@ -300,6 +300,47 @@ describe('golpe na batida', () => {
       }).on('V1');
       expect(clips.some((clip) => clip.keyframes.speed?.length)).toBe(false);
     }
+    // FPS igual ao do projeto: nada de micro-câmera-lenta "sem quadros"; só a rampa de velocidade das
+    // edições (a exportação interpola o movimento), cobrindo exatamente o trecho de origem
+    const same = run([makeEpisode(30)], { focus: 'fight', hitSync: true }).on('V1');
+    for (const clip of same.filter((c) => c.keyframes.speed?.length)) {
+      expect(clip.reason).toMatch(/rampa de velocidade|câmera lenta no golpe/);
+      expect(clip.sourceOutUs - clip.sourceInUs).toBeCloseTo(speedCurveTotal(clip), -3);
+    }
+  });
+
+  it('rampa de velocidade só em plano com movimento de verdade: chega rápido e o golpe fica lento na batida', () => {
+    const withMotion = (subjectSpeed: number) => {
+      const ep = twoFights('ep1', 0.7, 0.7);
+      ep.sourceFps = { num: 30, den: 1 };
+      ep.vision = {
+        version: 'v2',
+        model: 'teste',
+        shots: Object.fromEntries(ep.analysis.shots.map((shot) => {
+          const local: LocalVisualFeatures = {
+            version: 3, samples: 2, lumaGrid: Array.from({ length: 64 }, () => 0.5), edgeGrid: Array.from({ length: 16 }, () => 0.5),
+            colorHistogram: Array.from({ length: 12 }, () => 0.25), brightness: 0.5, saturation: 0.5, entropy: 0.5, edgeDensity: 0.5,
+            centerOfVisualMass: [0.5, 0.5], temporalMotion: 0.5, globalShift: [0, 0], globalMotion: 0.5,
+            motionEvents: [{
+              startS: shot.startS, endS: shot.endS, cameraMotion: 'static' as const, directionDeg: null, speed: 0, scaleSpeed: 0, confidence: 0.9,
+              subjectMotion: { directionDeg: 0, speed: subjectSpeed, confidence: 0.9 }, apparentScaleChange: 'none' as const, abruptFramingChange: false,
+            }],
+            motionConfidence: 0.9, fingerprint: `fp-${shot.startS}`, sceneType: 'action', sceneTypeConfidence: 0.9,
+          };
+          return [shotKey(shot.startS), { characters: ['A'], fight: true, note: 'Ataque', action: 'combate', confidence: 0.95, local }];
+        })),
+      };
+      return run([ep], { focus: 'fight', hitSync: true, adaptiveSpeed: true }).on('V1').filter((clip) => /rampa de velocidade|câmera lenta no golpe/.test(clip.reason ?? ''));
+    };
+    const ramps = withMotion(0.12);
+    expect(ramps.length).toBeGreaterThan(0);
+    for (const clip of ramps) {
+      expect(clip.sourceOutUs - clip.sourceInUs).toBeCloseTo(speedCurveTotal(clip), -3);
+      const values = clip.keyframes.speed!.map((k) => k.value);
+      expect(Math.min(...values)).toBeLessThan(0.5);
+    }
+    // desenho parado (tremida/brilho sobre um quadro fixo): nada de câmera lenta "congelada"
+    expect(withMotion(0.01)).toEqual([]);
   });
 
   it('acelera uma preparação identificada durante o crescimento musical', () => {

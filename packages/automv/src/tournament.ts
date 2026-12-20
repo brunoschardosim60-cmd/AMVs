@@ -262,7 +262,8 @@ export function generateBestAmv(input: {
           ...baseResolved,
           autonomous: false,
           dynamicTypography: true,
-          style: baseResolved.style === 'hype' ? 'superacao' : 'hype',
+          // com o clima travado pelo usuário, a variação muda o ritmo/drama, não a intenção
+          style: baseResolved.lockedStyle ? baseResolved.style : baseResolved.style === 'hype' ? 'superacao' : 'hype',
           seed,
         },
       });

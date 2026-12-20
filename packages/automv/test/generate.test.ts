@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { shotKey, type EpisodeAnalysis, type MusicAnalysis, type Shot } from '@amv/analysis';
 import { applyCommand, ClipSchema, clipEndUs, createProject, evaluateKeyframes, findOverlaps, type Asset, type Clip, type Project } from '@amv/project';
 import { chooseMusicRange, generateAmv, lyricCueKey, makeSlots, recommendStyle, styleDef, type EpisodeInput, type GenerateOptions, type MusicInput, voiceGainDb, scoreSpeechCandidate } from '../src/index.js';
+import { cleanTitleText, TITLE_BEHIND_REASON, titleWordFromLine } from '../src/index.js';
 
 const S = 1_000_000;
 
@@ -1465,5 +1466,64 @@ describe('integração das melhorias do patch', () => {
     expect(sfxClips.some((c) => c.assetId === 'sfx-hit' || c.assetId === 'sfx-clash')).toBe(true);
     const animeHitBursts = out.clips.filter((c) => c.trackId === voiceTrack.id && c.label === 'Golpe anime');
     expect(animeHitBursts.length).toBeGreaterThan(0);
+  });
+});
+
+describe('título gigante atrás do personagem (referências de edição)', () => {
+  const withCharacters = (id: string, seed: number): EpisodeInput => {
+    const ep = episode(id, 150, seed);
+    ep.vision = {
+      version: 'v2',
+      model: 'teste',
+      shots: Object.fromEntries(ep.analysis.shots.map((shot) => [
+        shotKey(shot.startS),
+        { characters: ['Personagem A'], fight: true, note: 'Ataque', action: 'combate', confidence: 0.9 },
+      ])),
+    };
+    return ep;
+  };
+  const gen = (opts: Partial<GenerateOptions>) => {
+    const p = project();
+    const r = generateAmv(p, music(), [withCharacters('ep1', 3), withCharacters('ep2', 51)], { ...base, depthCutoutOnDrop: true, ...opts });
+    const out = applyCommand(p, { type: 'batch', commands: r.commands }).project;
+    return { p, r, out };
+  };
+
+  it('no drop, a palavra do usuário fica entre o vídeo e o personagem recortado (V1 → título → V2)', () => {
+    const { p, r, out } = gen({ titleText: 'asta' });
+    const titles = out.clips.filter((c) => c.reason?.startsWith(TITLE_BEHIND_REASON));
+    expect(titles.length).toBe(1);
+    const t = titles[0]!;
+    expect(t.text?.text).toBe('ASTA');
+    expect(t.text?.behindCutout).toBe(true);
+    expect(t.text!.size).toBeGreaterThan(p.settings.height * 0.3);
+    const v2 = out.tracks.find((tr) => tr.name === 'V2')!.id;
+    const layer = out.clips.find((c) => c.trackId === v2 && c.timelineStartUs === t.timelineStartUs);
+    expect(layer?.mask).toBe('subject-focus');
+    expect(layer?.durationUs).toBe(t.durationUs);
+    expect(t.timelineStartUs / S).toBeGreaterThanOrEqual(r.summary.drop! - 0.06);
+    expect(t.timelineStartUs / S).toBeLessThanOrEqual(r.summary.drop! + 4.5);
+    expect(t.durationUs).toBeGreaterThanOrEqual(700_000);
+    // nada de outro texto por cima do título
+    const others = out.clips.filter((c) => c.text && c.id !== t.id && c.timelineStartUs < t.timelineStartUs + t.durationUs && c.timelineStartUs + c.durationUs > t.timelineStartUs);
+    expect(others).toEqual([]);
+  });
+
+  it('sem palavra do usuário, usa a palavra forte da fala de impacto; sem fala, não inventa título', () => {
+    const { out } = gen({});
+    const title = out.clips.find((c) => c.reason?.startsWith(TITLE_BEHIND_REASON));
+    expect(title?.text?.text).toBe('DESISTIR');
+    const silent = gen({ useSpeech: false }).out.clips.filter((c) => c.reason?.startsWith(TITLE_BEHIND_REASON));
+    expect(silent).toEqual([]);
+  });
+
+  it('escolhe a palavra de conteúdo que fecha o grito', () => {
+    expect(titleWordFromLine("But that's called fear!")).toBe('FEAR');
+    expect(titleWordFromLine('Eu jamais vou me render!')).toBe('RENDER');
+    expect(titleWordFromLine('What the hell are you?!')).toBeNull();
+    expect(titleWordFromLine('Vamos!')).toBeNull();
+    expect(cleanTitleText('  asta  ')).toBe('ASTA');
+    expect(cleanTitleText('black clover forever')).toBe('BLACK CLOVER');
+    expect(cleanTitleText('')).toBeNull();
   });
 });

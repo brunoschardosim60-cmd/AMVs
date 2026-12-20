@@ -26,6 +26,9 @@
 8. **Letra da música e tradução das falas precisam de reconhecimento de voz e tradutor:**
    Sem Whisper (analisador com módulo de fala) e sem acesso ao tradutor, o AMV sai sem letra e com as falas no idioma da legenda do episódio. Colar a letra ou um .LRC resolve a letra.
 
+9. **Câmera lenta e palavra gigante dependem da análise do episódio (0.11.0):**
+   A rampa de velocidade só entra em plano com movimento medido pela análise visual local (eventos de movimento); episódio sem essa análise fica sem câmera lenta — melhor que um "congelado". A palavra gigante só aparece com o recorte neural do personagem funcionando e com uma palavra (a digitada ou a da fala de impacto).
+
 ---
 
 ## Histórico de validações

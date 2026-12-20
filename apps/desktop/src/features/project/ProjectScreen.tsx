@@ -276,7 +276,7 @@ export function ProjectScreen() {
           <Button size="sm" icon={<Bot size={14} />} variant={assistantOpen ? 'primary' : undefined} onClick={() => setAssistantOpen((v) => !v)} title="Assistente: peça mudanças, ideias e análise do AMV">
             Assistente
           </Button>
-          <Button size="sm" icon={<Wand2 size={14} />} onClick={() => setGenerating(true)} title="Gerar um AMV automaticamente a partir da música e dos episódios">
+          <Button size="sm" icon={<Wand2 size={14} />} variant={project.clips.some((clip) => clip.assetId) ? undefined : 'primary'} onClick={() => setGenerating(true)} title="Gerar um AMV automaticamente a partir da música e dos episódios">
             Gerar meu AMV
           </Button>
           </div>
