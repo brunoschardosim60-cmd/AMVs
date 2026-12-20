@@ -321,9 +321,9 @@ describe('arco da história (música inteira)', () => {
     const out = applyCommand(p, { type: 'batch', commands: r.commands }).project;
     const v1Id = out.tracks.filter((t) => t.kind === 'video').at(-1)!.id;
     const v1 = out.clips.filter((c) => c.trackId === v1Id).sort((a, b) => a.timelineStartUs - b.timelineStartUs);
-    const actOf = (c: (typeof v1)[number]) => /Arco da história: (Gancho|Volta|Fundo|Virada|Final)/.exec(c.reason ?? '')?.[1] ?? null;
+    const actOf = (c: (typeof v1)[number]) => /Arco da história: (Gancho|Volta|Fundo|Explosão|Virada|Final)/.exec(c.reason ?? '')?.[1] ?? null;
     const order = v1.map(actOf).filter((a, i, all) => a && a !== all[i - 1]);
-    expect(order).toEqual(['Gancho', 'Volta', 'Fundo', 'Virada', 'Final']);
+    expect(order).toEqual(['Gancho', 'Volta', 'Fundo', 'Explosão', 'Virada', 'Final']);
     const epEnd = shortEp.analysis.durationS;
     const src = (act: string) => v1.filter((c) => actOf(c) === act).map((c) => c.sourceInUs / S);
     expect(Math.min(...src('Gancho'))).toBeGreaterThan(epEnd * 0.6);
@@ -335,6 +335,12 @@ describe('arco da história (música inteira)', () => {
       const s = src(act);
       expect(s.filter((x, i) => i > 0 && x < s[i - 1]! - 30).length).toBeLessThanOrEqual(1);
     }
+    // o drop explode com os golpes mais fortes da luta, não com a cena que vem depois do fundo do poço
+    const intensityOf = (c: (typeof v1)[number]) => shots.find((sh) => c.sourceInUs / S >= sh.startS - 1e-3 && c.sourceInUs / S < sh.endS)?.intensity ?? 0;
+    const avg = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / Math.max(1, xs.length);
+    const boom = v1.filter((c) => actOf(c) === 'Explosão');
+    expect(boom.length).toBeGreaterThanOrEqual(2);
+    expect(avg(boom.map(intensityOf))).toBeGreaterThan(avg(v1.filter((c) => actOf(c) === 'Virada').map(intensityOf)));
     // o "rebobinar" depois do gancho é marcado por um clarão
     expect(v1.find((c) => actOf(c) === 'Volta')!.effects.some((e) => e.effect === 'flash')).toBe(true);
   });

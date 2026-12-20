@@ -3206,8 +3206,8 @@ function generateInner(project: Project, music: MusicInput, episodes: EpisodeInp
         // golpe já no corte: segura o impacto lento e sai acelerando
         impactAtUs = 0;
         curve = [
-          { atUs: 0, value: 0.38, easing: 'linear' },
-          { atUs: Math.round(durUs * 0.55), value: 0.38, easing: 'linear' },
+          { atUs: 0, value: 0.45, easing: 'linear' },
+          { atUs: Math.round(durUs * 0.55), value: 0.45, easing: 'linear' },
           { atUs: durUs, value: 1.5, easing: 'ease-in-out' },
         ];
       } else {
@@ -3217,8 +3217,8 @@ function generateInner(project: Project, music: MusicInput, episodes: EpisodeInp
         curve = [
           { atUs: 0, value: 1.9, easing: 'linear' },
           { atUs: Math.max(1, impactAtUs - 60_000), value: 1.9, easing: 'linear' },
-          { atUs: Math.min(durUs - 1, impactAtUs + 50_000), value: 0.38, easing: 'ease-in-out' },
-          { atUs: durUs, value: 0.46, easing: 'linear' },
+          { atUs: Math.min(durUs - 1, impactAtUs + 50_000), value: 0.45, easing: 'ease-in-out' },
+          { atUs: durUs, value: 0.5, easing: 'linear' },
         ];
       }
       const probe = baseClip(v1.id, c.ep.assetId, sl.startS, len, srcIn, '', { keyframes: { speed: curve } });
@@ -3230,7 +3230,10 @@ function generateInner(project: Project, music: MusicInput, episodes: EpisodeInp
       // depois do golpe (tremida/brilho sobre um quadro parado) e a rampa virava um "congelado"
       const slowFrom = hit ? rampIn : c.shot.peakS;
       const moving = (visual?.local?.motionEvents ?? []).some((ev) =>
-        ev.confidence >= 0.55 && !ev.abruptFramingChange
+        ev.confidence >= 0.65 && !ev.abruptFramingChange
+        // movimento com direção (golpe, corrida, câmera andando): explosão/clarão muda a imagem
+        // sem direção e virava um "congelado" em câmera lenta
+        && (ev.subjectMotion?.directionDeg !== null && ev.subjectMotion?.directionDeg !== undefined ? true : ev.cameraMotion !== 'unknown')
         && Math.max(ev.speed ?? 0, ev.subjectMotion?.speed ?? 0) >= 0.06
         && ev.startS < rampOut && ev.endS > slowFrom);
       if (
@@ -3528,7 +3531,10 @@ function generateInner(project: Project, music: MusicInput, episodes: EpisodeInp
     }
     // Push-in/pull-out cinematográfico em planos mais longos sem impacto (mantém a imagem viva
     // mesmo sem IA de visão externa, respeitando useEffects=false).
-    if (opts.useEffects && !visualScaleKeyframes.length && len >= 1.1 && !sl.isDrop) {
+    // plano parado (rosto falando, desenho segurado) também ganha o empurrão de câmera: sem ele,
+    // 0,7–1 s de quadro fixo parece vídeo travado
+    const stillShot = c.shot.motion < 0.12 && !speedKeyframes.length;
+    if (opts.useEffects && !visualScaleKeyframes.length && (len >= 1.1 || (stillShot && len >= 0.6)) && !sl.isDrop) {
       const strength = Math.min(0.065, 0.028 + len * 0.008);
       const out = slotIndex % 2 === 1;
       const from = out ? punchScale * (1 + strength) : punchScale;

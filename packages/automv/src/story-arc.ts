@@ -22,7 +22,7 @@ export interface ArcSlot {
   energy: number;
 }
 
-export type StoryActName = 'gancho' | 'historia' | 'queda' | 'virada' | 'final';
+export type StoryActName = 'gancho' | 'historia' | 'queda' | 'explosao' | 'virada' | 'final';
 
 export interface StoryAct<C> {
   name: StoryActName;
@@ -42,7 +42,8 @@ export const STORY_ACT_LABELS: Record<StoryActName, string> = {
   gancho: 'Gancho: cena do fim do episódio',
   historia: 'Volta ao começo da história',
   queda: 'Fundo do poço antes do drop',
-  virada: 'Virada no drop',
+  explosao: 'Explosão no drop: os golpes mais fortes da luta',
+  virada: 'Virada: a luta segue até a vitória',
   final: 'Final: a vitória, fechando o gancho',
 };
 
@@ -136,11 +137,32 @@ export function planStoryArc<C extends ArcCandidate>(input: {
   }
 
   const endPool = ordered.slice(endFrom);
+  // A virada começa onde a ação começa: logo depois do fundo do poço o episódio costuma ter
+  // conversa/preparação, e o drop abria com gente conversando. Pula a calmaria (sem roubar
+  // as cenas que a virada precisa para os seus cortes).
+  const climaxFromMin = low + lowHalf;
+  const climaxFromMax = Math.max(climaxFromMin, endFrom - need(counts.climax, 1.02));
+  const tail = smooth.slice(climaxFromMin, endFrom).sort((a, b) => a - b);
+  const actionLevel = tail.length ? Math.max(0.45, tail[Math.floor(tail.length * 0.5)]!) : 0.45;
+  let climaxFrom = climaxFromMin;
+  while (climaxFrom < climaxFromMax && smooth[climaxFrom]! < actionLevel) climaxFrom++;
+  const climaxPool = ordered.slice(climaxFrom, endFrom);
+  // Explosão: os ~2 compassos do drop pegam os golpes mais fortes da luta (de qualquer ponto
+  // dela) — o "BUM" depois do personagem no chão; depois a virada segue a luta em ordem.
+  const explodeTo = clamp(idxAt(dropS + 4), dropIdx + 2, dropIdx + Math.max(2, Math.floor(counts.climax / 4)));
+  const explodeCount = explodeTo - dropIdx;
+  const explodePool = [...climaxPool]
+    .sort((a, b) => weight(b) - weight(a))
+    .slice(0, explodeCount * 2 + 2)
+    .sort((a, b) => a.episodeOrder - b.episodeOrder || a.sourceStartS - b.sourceStartS);
   const acts: StoryAct<C>[] = [
     { name: 'gancho', label: STORY_ACT_LABELS.gancho, from: 0, to: hookTo, pool: endPool },
     { name: 'historia', label: STORY_ACT_LABELS.historia, from: hookTo, to: lowFrom, pool: ordered.slice(0, low - lowHalf) },
     { name: 'queda', label: STORY_ACT_LABELS.queda, from: lowFrom, to: dropIdx, pool: ordered.slice(low - lowHalf, low + lowHalf) },
-    { name: 'virada', label: STORY_ACT_LABELS.virada, from: dropIdx, to: outroFrom, pool: ordered.slice(low + lowHalf, endFrom) },
+    ...(explodeCount >= 2 && explodePool.length >= explodeCount
+      ? [{ name: 'explosao' as const, label: STORY_ACT_LABELS.explosao, from: dropIdx, to: explodeTo, pool: explodePool }]
+      : []),
+    { name: 'virada', label: STORY_ACT_LABELS.virada, from: explodeCount >= 2 && explodePool.length >= explodeCount ? explodeTo : dropIdx, to: outroFrom, pool: climaxPool },
     { name: 'final', label: STORY_ACT_LABELS.final, from: outroFrom, to: S, pool: endPool },
   ];
   return { acts };
