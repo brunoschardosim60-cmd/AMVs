@@ -3200,54 +3200,59 @@ function generateInner(project: Project, music: MusicInput, episodes: EpisodeInp
       && velocityRamps < Math.max(1, Math.floor(D / 14)) && sl.startS - lastVelocityRampS >= 3.5
     ) {
       const durUs = us(len);
-      let impactAtUs: number;
-      let curve: Keyframe[];
-      if (hit) {
-        // golpe já no corte: segura o impacto lento e sai acelerando
-        impactAtUs = 0;
-        curve = [
-          { atUs: 0, value: 0.45, easing: 'linear' },
-          { atUs: Math.round(durUs * 0.55), value: 0.45, easing: 'linear' },
-          { atUs: durUs, value: 1.5, easing: 'ease-in-out' },
-        ];
-      } else {
-        // chega rápido e o golpe cai numa batida dentro do plano (ou a ~40%)
-        const internal = slotBeats.find((b) => b >= sl.startS + len * 0.3 && b <= sl.startS + len * 0.62);
-        impactAtUs = us((internal ?? sl.startS + len * 0.4) - sl.startS);
-        curve = [
-          { atUs: 0, value: 1.9, easing: 'linear' },
-          { atUs: Math.max(1, impactAtUs - 60_000), value: 1.9, easing: 'linear' },
-          { atUs: Math.min(durUs - 1, impactAtUs + 50_000), value: 0.45, easing: 'ease-in-out' },
-          { atUs: durUs, value: 0.5, easing: 'linear' },
-        ];
-      }
-      const probe = baseClip(v1.id, c.ep.assetId, sl.startS, len, srcIn, '', { keyframes: { speed: curve } });
-      const totalUs = speedCurveTotal(probe);
-      const beforeUs = speedCurveIntegral(probe, impactAtUs);
-      const rampIn = c.shot.peakS - beforeUs / S;
-      const rampOut = rampIn + totalUs / S;
-      // câmera lenta só onde há movimento de verdade no trecho lento: anime segura o desenho
-      // depois do golpe (tremida/brilho sobre um quadro parado) e a rampa virava um "congelado"
-      const slowFrom = hit ? rampIn : c.shot.peakS;
-      const moving = (visual?.local?.motionEvents ?? []).some((ev) =>
-        ev.confidence >= 0.65 && !ev.abruptFramingChange
-        // movimento com direção (golpe, corrida, câmera andando): explosão/clarão muda a imagem
-        // sem direção e virava um "congelado" em câmera lenta
-        && (ev.subjectMotion?.directionDeg !== null && ev.subjectMotion?.directionDeg !== undefined ? true : ev.cameraMotion !== 'unknown')
-        && Math.max(ev.speed ?? 0, ev.subjectMotion?.speed ?? 0) >= 0.06
-        && ev.startS < rampOut && ev.endS > slowFrom);
-      if (
-        totalUs > 0 && rampIn >= c.shot.startS + 0.02 && rampOut <= c.shot.endS - 0.02
-        && moving && !overlapsUsedInterval(c.assetId, rampIn, rampOut)
-      ) {
-        srcIn = rampIn;
-        speedKeyframes = curve;
-        speedSourceSpanUs = Math.round(totalUs);
-        adaptiveSpeedReason = hit
-          ? 'câmera lenta no golpe e saída acelerada (rampa de velocidade)'
-          : 'rampa de velocidade: chega rápido e o golpe fica em câmera lenta na batida';
-        velocityRamps++;
-        lastVelocityRampS = sl.startS;
+      // golpe no corte: segura o impacto lento e sai acelerando
+      const slowFirst: Keyframe[] = [
+        { atUs: 0, value: 0.45, easing: 'linear' },
+        { atUs: Math.round(durUs * 0.55), value: 0.45, easing: 'linear' },
+        { atUs: durUs, value: 1.5, easing: 'ease-in-out' },
+      ];
+      // chega rápido e o golpe cai numa batida dentro do plano (ou a ~40%)
+      const internal = slotBeats.find((b) => b >= sl.startS + len * 0.3 && b <= sl.startS + len * 0.62);
+      const internalImpactUs = us((internal ?? sl.startS + len * 0.4) - sl.startS);
+      const fastIn: Keyframe[] = [
+        { atUs: 0, value: 1.9, easing: 'linear' },
+        { atUs: Math.max(1, internalImpactUs - 60_000), value: 1.9, easing: 'linear' },
+        { atUs: Math.min(durUs - 1, internalImpactUs + 50_000), value: 0.45, easing: 'ease-in-out' },
+        { atUs: durUs, value: 0.5, easing: 'linear' },
+      ];
+      // Sem golpe no corte, tenta primeiro "chega rápido"; se a preparação não cabe no plano
+      // (o pico costuma estar logo no começo), o golpe vai para o corte (que já é batida) e fica lento.
+      const variants: { curve: Keyframe[]; impactAtUs: number; slowFirst: boolean }[] = hit
+        ? [{ curve: slowFirst, impactAtUs: 0, slowFirst: true }]
+        : [{ curve: fastIn, impactAtUs: internalImpactUs, slowFirst: false }, { curve: slowFirst, impactAtUs: 0, slowFirst: true }];
+      for (const variant of variants) {
+        const probe = baseClip(v1.id, c.ep.assetId, sl.startS, len, srcIn, '', { keyframes: { speed: variant.curve } });
+        const totalUs = speedCurveTotal(probe);
+        const beforeUs = speedCurveIntegral(probe, variant.impactAtUs);
+        const rampIn = c.shot.peakS - beforeUs / S;
+        const rampOut = rampIn + totalUs / S;
+        // câmera lenta só onde há movimento de verdade no trecho lento: anime segura o desenho
+        // depois do golpe (tremida/brilho sobre um quadro parado) e a rampa virava um "congelado"
+        const slowFrom = variant.slowFirst ? rampIn : c.shot.peakS;
+        // Só com movimento medido no trecho lento (evento com direção e confiança). A medida de
+        // movimento do plano inteiro não serve: soco segurado com fogo tremendo mede "muito
+        // movimento" e em câmera lenta vira quadro parado. Na dúvida, sem câmera lenta.
+        const moving = (visual?.local?.motionEvents ?? []).some((ev) =>
+          ev.confidence >= 0.65 && !ev.abruptFramingChange
+          // movimento com direção (golpe, corrida, câmera andando): explosão/clarão muda a imagem
+          // sem direção e virava um "congelado" em câmera lenta
+          && (ev.subjectMotion?.directionDeg !== null && ev.subjectMotion?.directionDeg !== undefined ? true : ev.cameraMotion !== 'unknown')
+          && Math.max(ev.speed ?? 0, ev.subjectMotion?.speed ?? 0) >= 0.06
+          && ev.startS < rampOut && ev.endS > slowFrom);
+        if (
+          totalUs > 0 && rampIn >= c.shot.startS + 0.02 && rampOut <= c.shot.endS - 0.02
+          && moving && !overlapsUsedInterval(c.assetId, rampIn, rampOut)
+        ) {
+          srcIn = rampIn;
+          speedKeyframes = variant.curve;
+          speedSourceSpanUs = Math.round(totalUs);
+          adaptiveSpeedReason = variant.slowFirst
+            ? 'câmera lenta no golpe e saída acelerada (rampa de velocidade)'
+            : 'rampa de velocidade: chega rápido e o golpe fica em câmera lenta na batida';
+          velocityRamps++;
+          lastVelocityRampS = sl.startS;
+          break;
+        }
       }
     }
 
