@@ -174,6 +174,28 @@ describe('miniaturas e waveform', () => {
     loud.forEach((t, i) => expect(t).toBeCloseTo(i * 0.5, 1));
   });
 
+  it('waveform por arquivo temporário: mesmo resultado, nada de PCM pela saída padrão, sem sobrar arquivo', async () => {
+    const { probe } = await probeFile(runner, f('click_120bpm.wav'));
+    const viaStdout = await computeWaveform(runner, f('click_120bpm.wav'), probe, () => undefined);
+    let stdoutBytes = 0;
+    const counting: ProcessRunner = {
+      run: (tool, args, options = {}) => runner.run(tool, args, {
+        ...options,
+        ...(options.onStdoutBytes ? { onStdoutBytes: (b: Uint8Array) => { stdoutBytes += b.length; options.onStdoutBytes!(b); } } : {}),
+        ...(options.onStdout ? { onStdout: (t: string) => { stdoutBytes += t.length; options.onStdout!(t); } } : {}),
+      }),
+    };
+    const path = join(tmp, 'onda.pcm-1');
+    const viaFile = await computeWaveform(counting, f('click_120bpm.wav'), probe, () => undefined, undefined, null, 90_000, {
+      path,
+      read: (p) => nodeFs.readFile(p),
+      remove: (p) => nodeFs.remove(p),
+    });
+    expect(viaFile).toEqual(viaStdout);
+    expect(stdoutBytes).toBeLessThan(20_000);
+    expect(await nodeFs.exists(path)).toBe(false);
+  });
+
   it('interrompe waveform quando chegam bytes, mas o áudio não avança 5 s', async () => {
     const { probe } = await probeFile(runner, f('click_120bpm.wav'));
     const trickling: ProcessRunner = {

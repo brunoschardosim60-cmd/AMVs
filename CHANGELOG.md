@@ -5,6 +5,8 @@
 **Correção: a análise do episódio não fica mais horas parada.**
 
 - **"Ouvindo falas e gritos" e "Procurando legenda gravada na imagem" sem travar (`@amv/analysis`):** o áudio do episódio (~90 MB) e a faixa da imagem com a legenda (~90 MB) passavam pela saída padrão do FFmpeg até a tela; no app instalado isso virava dezenas de milhares de mensagens e a etapa levava horas (a barra ficava parada em 8% ou em 97%). Agora o FFmpeg grava num arquivo temporário na pasta de cache, o progresso vem do `-progress` e o arquivo é lido uma vez no fim — igual à etapa de cortes. A música também é lida assim.
+- **Forma de onda e quadros da análise visual pelo mesmo caminho (`@amv/media`, app):** a forma de onda grava o áudio num arquivo temporário e o vigia de travamento acompanha o `-progress`; no app instalado, qualquer saída binária do FFmpeg (quadros da análise visual local, quadros para a IA) vai para um arquivo temporário e é lida de uma vez, em vez de passar pela saída padrão.
+- **Sobras apagadas:** arquivos temporários deixados por uma análise interrompida (app fechado no meio) são apagados na próxima análise e na abertura do app.
 
 ## 0.11.0
 

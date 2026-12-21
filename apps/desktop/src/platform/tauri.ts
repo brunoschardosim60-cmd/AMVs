@@ -18,10 +18,50 @@ function toBytes(data: unknown): Uint8Array {
   return new TextEncoder().encode(String(data ?? ''));
 }
 
+let tempOutputSeq = 0;
+let tempOutputDir: Promise<string> | null = null;
+/** Pasta para as saídas binárias do FFmpeg (ver `runViaTempFile`). */
+function tempOutputFolder(): Promise<string> {
+  tempOutputDir ??= (async () => {
+    const dir = joinPath(await appCacheDir(), 'media', 'saidas-temporarias');
+    // sobras de uma sessão anterior (app fechado no meio de uma etapa) saem na abertura
+    await tfs.remove(dir, { recursive: true }).catch(() => undefined);
+    await tfs.mkdir(dir, { recursive: true }).catch(() => undefined);
+    return dir;
+  })();
+  return tempOutputDir;
+}
+
+/**
+ * Saída binária do FFmpeg ("pipe:1") vai para um arquivo temporário, não pela saída padrão.
+ * O plugin de processos entrega a saída padrão em muitas mensagens pequenas até a tela: áudio,
+ * quadros e faixas de imagem (dezenas de MB) levavam HORAS ("Ouvindo falas e gritos" parado em
+ * 8%, legenda gravada em 97%). Com o arquivo, o FFmpeg roda na velocidade normal e o app lê
+ * tudo de uma vez no fim; quem consome os bytes recebe os mesmos dados, em pedaços grandes.
+ */
+async function runViaTempFile(tool: Tool, args: string[], options: RunOptions): Promise<RunResult> {
+  const dir = await tempOutputFolder();
+  const file = joinPath(dir, `${Date.now()}-${++tempOutputSeq}.bin`);
+  const fileArgs = [...args.slice(0, -1), '-y', file];
+  const { onStdoutBytes, ...rest } = options;
+  try {
+    const r = await tauriRunner.run(tool, fileArgs, rest);
+    if (r.code === 0 && !options.signal?.aborted) {
+      const bytes = await tfs.readFile(file).catch(() => new Uint8Array(0));
+      const CHUNK = 4 << 20;
+      for (let o = 0; o < bytes.length; o += CHUNK) onStdoutBytes!(bytes.subarray(o, Math.min(bytes.length, o + CHUNK)));
+    }
+    return r;
+  } finally {
+    await tfs.remove(file).catch(() => undefined);
+  }
+}
+
 /** FFmpeg/FFprobe empacotados como sidecar (src-tauri/binaries). */
 const tauriRunner: ProcessRunner = {
   async run(tool: Tool, args: string[], options: RunOptions = {}): Promise<RunResult> {
     if (options.signal?.aborted) return { code: null, stdout: '', stderr: 'cancelado' };
+    if (tool === 'ffmpeg' && options.onStdoutBytes && args.at(-1) === 'pipe:1') return runViaTempFile(tool, args, options);
     const raw = !!options.onStdoutBytes;
     const cmd = raw
       ? Command.sidecar(`binaries/${tool}`, args, { encoding: 'raw' })
