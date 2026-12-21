@@ -1,5 +1,11 @@
 # Novidades
 
+## 0.11.1
+
+**Correção: a análise do episódio não fica mais horas parada.**
+
+- **"Ouvindo falas e gritos" e "Procurando legenda gravada na imagem" sem travar (`@amv/analysis`):** o áudio do episódio (~90 MB) e a faixa da imagem com a legenda (~90 MB) passavam pela saída padrão do FFmpeg até a tela; no app instalado isso virava dezenas de milhares de mensagens e a etapa levava horas (a barra ficava parada em 8% ou em 97%). Agora o FFmpeg grava num arquivo temporário na pasta de cache, o progresso vem do `-progress` e o arquivo é lido uma vez no fim — igual à etapa de cortes. A música também é lida assim.
+
 ## 0.11.0
 
 **AMV de nível profissional: cor viva com preto e branco só como destaque, vídeo suave no FPS do anime, legenda gravada escondida, tipografia nova, música entendida do começo ao fim e uma revisão final do diretor antes de entregar.**

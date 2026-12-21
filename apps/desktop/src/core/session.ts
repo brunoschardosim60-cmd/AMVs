@@ -1072,6 +1072,8 @@ export class ProjectSession {
         return;
       }
       setRt({ analysis: 'pending' });
+      // os arquivos temporários da análise (áudio, quadros) ficam nesta pasta
+      await this.platform.fs.mkdir(dir).catch(() => undefined);
       const probe = asset.probe;
       const result = await this.queue.enqueue({
         key: `analysis:${asset.hash}`,
@@ -1081,7 +1083,11 @@ export class ProjectSession {
         run: async ({ signal, report }) => {
           setRt({ analysis: 'running' });
           return kind === 'music'
-            ? analyzeMusicFile(env.runner, asset.path, probe.durationUs / 1e6, (f, d) => report(f, d), signal)
+            ? analyzeMusicFile(env.runner, asset.path, probe.durationUs / 1e6, (f, d) => report(f, d), signal, {
+                path: joinPath(dir, `audio-${Date.now()}.f32`),
+                read: (p) => this.platform.fs.readFile(p),
+                remove: (p) => this.platform.fs.remove(p),
+              })
             : analyzeEpisodeFile(env.runner, asset.path, art.proxyPath ?? asset.path, probe, (f, d) => report(f, d), signal, {
                 path: joinPath(dir, `quadros-${Date.now()}.txt`),
                 read: (p) => this.platform.fs.readFile(p),
