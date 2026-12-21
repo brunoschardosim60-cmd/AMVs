@@ -45,3 +45,27 @@ describe('legenda gravada lida por arquivo temporário', () => {
     expect(progress.at(-1)).toBeGreaterThan(0.8);
   });
 });
+
+describe('áudio lido por arquivo temporário', () => {
+  it('dá o mesmo PCM da saída padrão, com progresso e sem sobrar arquivo', async () => {
+    const { decodePcm } = await import('../src/index.js');
+    const audio = join(dir, 'tom.m4a');
+    execFileSync(ffmpeg, ['-y', '-loglevel', 'error', '-f', 'lavfi', '-i', 'sine=f=440:d=5', '-c:a', 'aac', audio]);
+    const node = new NodeRunner();
+    const viaStdout = await decodePcm(node, audio, 16000);
+    const path = join(dir, 'quadros-1-audio.f32');
+    const seen: number[] = [];
+    const viaFile = await decodePcm(node, audio, 16000, undefined, null, (s) => seen.push(s), {
+      path,
+      read: async (p) => new Uint8Array(readFileSync(p)),
+      remove: async (p) => unlinkSync(p),
+    });
+    expect(viaFile.length).toBe(viaStdout.length);
+    expect(viaFile.length).toBeGreaterThan(16000 * 4.5);
+    let maxDiff = 0;
+    for (let i = 0; i < viaFile.length; i += 97) maxDiff = Math.max(maxDiff, Math.abs(viaFile[i]! - viaStdout[i]!));
+    expect(maxDiff).toBeLessThan(1e-6);
+    expect(existsSync(path)).toBe(false);
+    expect(seen.length).toBeGreaterThan(0);
+  });
+});

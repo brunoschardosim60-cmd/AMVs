@@ -9,22 +9,59 @@ import { scanBurnedSubtitles } from './hardsubs.js';
 
 export type Report = (fraction: number, detail?: string) => void;
 
-/** Decodifica o áudio para PCM float mono. Memória: ~88 KB/s a 22 kHz (4 min ≈ 21 MB). */
-export async function decodePcm(runner: ProcessRunner, path: string, sampleRate: number, signal?: AbortSignal, streamIndex: number | null = null, onProgress?: (s: number) => void): Promise<Float32Array> {
+/**
+ * Decodifica o áudio para PCM float mono. Memória: ~88 KB/s a 22 kHz (4 min ≈ 21 MB).
+ * Com `scratch`, o FFmpeg grava o PCM num arquivo temporário e o app lê uma vez no fim: no app
+ * instalado, ~90 MB de áudio de um episódio pela saída padrão viravam dezenas de milhares de
+ * mensagens até a tela e a etapa "Ouvindo falas e gritos" levava horas. O progresso vem do "-progress".
+ */
+export async function decodePcm(
+  runner: ProcessRunner,
+  path: string,
+  sampleRate: number,
+  signal?: AbortSignal,
+  streamIndex: number | null = null,
+  onProgress?: (s: number) => void,
+  scratch?: ScratchFile,
+): Promise<Float32Array> {
+  const input = ['-i', path, '-map', streamIndex === null ? '0:a:0' : `0:${streamIndex}`, '-vn', '-ac', '1', '-ar', String(sampleRate), '-f', 'f32le'];
+  if (scratch) {
+    let lastS = -1;
+    const r = await runner.run('ffmpeg', ['-hide_banner', '-nostdin', '-loglevel', 'error', '-progress', 'pipe:1', '-nostats', ...input, '-y', scratch.path], {
+      signal,
+      onStdout: (chunk: string) => {
+        const m = chunk.match(/out_time_(?:us|ms)=(\d+)/);
+        if (!m) return;
+        const sec = Number(m[1]) / 1e6;
+        if (sec - lastS >= 1) {
+          lastS = sec;
+          onProgress?.(sec);
+        }
+      },
+    });
+    if (signal?.aborted || r.code !== 0) {
+      await scratch.remove(scratch.path).catch(() => undefined);
+      if (signal?.aborted) throw new CancelledError();
+      throw new ToolError('ffmpeg', r.code, r.stderr);
+    }
+    const bytes = await scratch.read(scratch.path);
+    await scratch.remove(scratch.path).catch(() => undefined);
+    const n = Math.floor(bytes.length / 4);
+    // cópia alinhada: o buffer lido pode não começar num múltiplo de 4
+    const aligned = new Uint8Array(n * 4);
+    aligned.set(bytes.subarray(0, n * 4));
+    return new Float32Array(aligned.buffer, 0, n);
+  }
   const chunks: Uint8Array[] = [];
   let total = 0;
-  const r = await runner.run(
-    'ffmpeg',
-    ['-hide_banner', '-nostdin', '-loglevel', 'error', '-i', path, '-map', streamIndex === null ? '0:a:0' : `0:${streamIndex}`, '-vn', '-ac', '1', '-ar', String(sampleRate), '-f', 'f32le', 'pipe:1'],
-    {
-      signal,
-      onStdoutBytes: (b) => {
-        chunks.push(b.slice());
-        total += b.length;
-        onProgress?.(total / 4 / sampleRate);
-      },
+  const r = await runner.run('ffmpeg', ['-hide_banner', '-nostdin', '-loglevel', 'error', ...input, 'pipe:1'], {
+    signal,
+    onStdoutBytes: (b) => {
+      chunks.push(b.slice());
+      total += b.length;
+      onProgress?.(total / 4 / sampleRate);
     },
-  );
+  });
   if (signal?.aborted) throw new CancelledError();
   if (r.code !== 0) throw new ToolError('ffmpeg', r.code, r.stderr);
   const all = new Uint8Array(total);
@@ -141,10 +178,10 @@ export async function embeddedSubtitles(runner: ProcessRunner, path: string, pro
   return cues.map((cue) => ({ ...cue, language }));
 }
 
-export async function analyzeMusicFile(runner: ProcessRunner, path: string, durationS: number, report: Report, signal?: AbortSignal): Promise<MusicAnalysis> {
+export async function analyzeMusicFile(runner: ProcessRunner, path: string, durationS: number, report: Report, signal?: AbortSignal, scratch?: ScratchFile): Promise<MusicAnalysis> {
   const SR = 22050;
   report(0, 'Lendo o áudio');
-  const pcm = await decodePcm(runner, path, SR, signal, null, (s) => report(0.6 * Math.min(1, s / Math.max(1, durationS)), 'Lendo o áudio'));
+  const pcm = await decodePcm(runner, path, SR, signal, null, (s) => report(0.6 * Math.min(1, s / Math.max(1, durationS)), 'Lendo o áudio'), scratch);
   report(0.65, 'Procurando batidas e o drop');
   const a = analyzeMusic(pcm, SR);
   report(1);
@@ -165,7 +202,8 @@ export async function analyzeEpisodeFile(runner: ProcessRunner, originalPath: st
     report(0.03, 'Ouvindo falas e gritos');
     const SR = 16000;
     speechAudioStreamIndex = pickAudioStreamByLanguage(probe.audio);
-    const pcm = await decodePcm(runner, originalPath, SR, signal, speechAudioStreamIndex, (s) => report(0.03 + 0.25 * Math.min(1, s / Math.max(1, durationS)), 'Ouvindo falas e gritos'));
+    const pcmScratch = scratch ? { ...scratch, path: scratch.path.replace(/\.txt$/, '') + '-audio.f32' } : undefined;
+    const pcm = await decodePcm(runner, originalPath, SR, signal, speechAudioStreamIndex, (s) => report(0.03 + 0.25 * Math.min(1, s / Math.max(1, durationS)), 'Ouvindo falas e gritos'), pcmScratch);
     feat = voiceFeatures(pcm, SR);
   }
   const speech = detectSpeech(feat, subtitles);

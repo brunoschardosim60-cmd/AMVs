@@ -189,6 +189,7 @@ export async function computeWaveform(
   signal?: AbortSignal,
   streamIndex: number | null = null,
   stallTimeoutMs = WAVEFORM_STALL_TIMEOUT_MS,
+  scratch?: { path: string; read(path: string): Promise<Uint8Array>; remove(path: string): Promise<void> },
 ): Promise<Waveform> {
   const acc = new PeakAccumulator(WAVEFORM_BASE_BUCKET);
   const totalSamples = Math.max(1, (probe.durationUs / 1e6) * WAVEFORM_RATE);
@@ -208,8 +209,26 @@ export async function computeWaveform(
   signal?.addEventListener('abort', abortFromCaller, { once: true });
   resetStallTimer();
   let r: Awaited<ReturnType<ProcessRunner['run']>>;
+  // Com `scratch`, o PCM vai para um arquivo temporário (no app instalado, dezenas de MB pela saída
+  // padrão levavam muito tempo) e o vigia de travamento acompanha o "-progress" do FFmpeg.
+  const progressArgs = (args: string[]) => ['-progress', 'pipe:1', '-nostats', ...args.slice(0, -1), '-y', scratch!.path];
+  let progressS = 0;
   try {
-    r = await runner.run('ffmpeg', waveformPcmArgs(input, streamIndex, probe.durationUs), {
+    r = scratch
+      ? await runner.run('ffmpeg', progressArgs(waveformPcmArgs(input, streamIndex, probe.durationUs)), {
+          signal: processController.signal,
+          onStdout: (chunk) => {
+            const m = chunk.match(/out_time_(?:us|ms)=(\d+)/);
+            if (!m || processController.signal.aborted) return;
+            const sec = Number(m[1]) / 1e6;
+            if (sec - progressS >= 5) {
+              progressS = sec;
+              resetStallTimer();
+              report(Math.min(0.99, sec / Math.max(1e-6, probe.durationUs / 1e6)), `áudio ${formatWaveformTime(sec)} / ${formatWaveformTime(probe.durationUs / 1e6)}`);
+            }
+          },
+        })
+      : await runner.run('ffmpeg', waveformPcmArgs(input, streamIndex, probe.durationUs), {
       signal: processController.signal,
       onStdoutBytes: (chunk) => {
         acc.push(chunk);
@@ -229,6 +248,13 @@ export async function computeWaveform(
   } finally {
     if (stallTimer !== undefined) clearTimeout(stallTimer);
     signal?.removeEventListener('abort', abortFromCaller);
+  }
+  if (scratch) {
+    if (r.code === 0 && !signal?.aborted && !stalled) {
+      const bytes = await scratch.read(scratch.path).catch(() => new Uint8Array(0));
+      acc.push(bytes);
+    }
+    await scratch.remove(scratch.path).catch(() => undefined);
   }
   if (signal?.aborted) throw new CancelledError();
   if (stalled) {
@@ -254,7 +280,11 @@ export async function makeWaveformFile(
   report: Reporter,
   signal?: AbortSignal,
 ): Promise<Waveform> {
-  const w = await computeWaveform(runner, input, probe, report, signal);
+  const w = await computeWaveform(runner, input, probe, report, signal, null, WAVEFORM_STALL_TIMEOUT_MS, {
+    path: `${output}.pcm-${Date.now()}`,
+    read: (p) => fs.readFile(p),
+    remove: (p) => fs.remove(p),
+  });
   await atomicOutput(fs, output, async (tmp) => fs.writeFile(tmp, encodeWaveform(w)));
   return w;
 }
